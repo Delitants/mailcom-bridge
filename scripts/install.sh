@@ -31,6 +31,12 @@ if [[ ! -f .env ]]; then
     [[ $port =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || { printf 'Invalid port.\n' >&2; exit 1; }
   done
   [[ $imap_port != "$smtp_port" ]] || { printf 'IMAP and SMTP ports must differ.\n' >&2; exit 1; }
+  read -r -p 'Apple Mail compatibility: treat IMAP Copy as Move (true Copy To will move) [y/N]: ' copy_answer
+  case $copy_answer in
+    y|Y|yes|YES|Yes) copy_as_move=1 ;;
+    ''|n|N|no|NO|No) copy_as_move=0 ;;
+    *) printf 'Answer yes or no.\n' >&2; exit 1 ;;
+  esac
   {
     printf 'BRIDGE_BIND=%s\n' "$bridge_bind"
     printf 'BRIDGE_HOST=%s\n' "$bridge_host"
@@ -38,6 +44,7 @@ if [[ ! -f .env ]]; then
     printf 'SMTP_PORT=%s\n' "$smtp_port"
     printf 'BRIDGE_UID=%s\n' "$bridge_uid"
     printf 'BRIDGE_GID=%s\n' "$bridge_gid"
+    printf 'BRIDGE_COPY_AS_MOVE=%s\n' "$copy_as_move"
   } > .env
   chmod 600 .env
 fi

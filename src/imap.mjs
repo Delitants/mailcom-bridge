@@ -57,7 +57,8 @@ const assertBatchSuccess = (result, id) => {
 };
 
 export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays = 365,
-  readOnly = process.env.BRIDGE_READ_ONLY === '1', listenHost = '0.0.0.0', port = 1993 }) {
+  readOnly = process.env.BRIDGE_READ_ONLY === '1', copyAsMove = false,
+  listenHost = '0.0.0.0', port = 1993 }) {
   const pollMs = Math.max(10_000, Number(process.env.BRIDGE_POLL_MS) || 15_000);
   const diagnostic = process.env.BRIDGE_DIAG === '1';
   if (!Number.isSafeInteger(maxAgeDays) || maxAgeDays < 0 || maxAgeDays > 36500) throw new Error('Invalid BRIDGE_MAX_AGE_DAYS');
@@ -440,7 +441,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
         const op = uidMatch ? uidMatch[1].toUpperCase() : verb;
         const rest = uidMatch ? uidMatch[2] : args;
         const byUid = Boolean(uidMatch);
-        if (['SEARCH', 'FETCH', 'STORE', 'CHECK', 'MOVE', 'EXPUNGE'].includes(op)) current();
+        if (['SEARCH', 'FETCH', 'STORE', 'CHECK', 'MOVE', 'COPY', 'EXPUNGE'].includes(op)) current();
         if (op === 'CHECK') return ok(tag);
         if (op === 'EXPUNGE') {
           if (selectedReadOnly) return no(tag, 'Mailbox is read-only');
@@ -448,7 +449,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           await expunge(true, byUid ? rest : undefined);
           return ok(tag, 'EXPUNGE completed');
         }
-        if (op === 'MOVE') {
+        if (op === 'MOVE' || (op === 'COPY' && copyAsMove)) {
           if (selectedReadOnly) return no(tag, 'Mailbox is read-only');
           const parts = rest.match(/^([^\s]+)\s+([\s\S]+)$/);
           if (!parts) return no(tag, 'Invalid MOVE');
@@ -456,6 +457,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           const destination = (await folders(account)).find((f) => f.name.toUpperCase() === destinationName.toUpperCase());
           if (!destination) return no(tag, 'Mailbox not found');
           if (destination.id === selectedFolder.id) return ok(tag, 'MOVE completed');
+          if (op === 'COPY') console.log(JSON.stringify({ event: 'imap-copy-as-move', accountId: account.id?.slice(0, 12) }));
           const include = parseSet(parts[1], byUid ? selected.uidNext - 1 : selected.rows.length);
           const matchingIds = new Set(selected.rows.filter((row, index) => include(byUid ? row.uid : index + 1)).map((row) => row.id));
           for (let index = 0; index < selected.rows.length;) {

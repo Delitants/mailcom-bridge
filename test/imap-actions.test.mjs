@@ -9,7 +9,7 @@ import test from 'node:test';
 import tls from 'node:tls';
 import { startImap } from '../src/imap.mjs';
 
-async function fixture() {
+async function fixture(copyAsMove = false) {
   const directory = await mkdtemp(join(tmpdir(), 'mailcom-bridge-actions-'));
   const keyPath = join(directory, 'key.pem');
   const certPath = join(directory, 'cert.pem');
@@ -51,7 +51,7 @@ async function fixture() {
     },
   };
   const server = startImap({ accounts: [account], authenticate: async (_, password) => password === 'test-password',
-    tls: { key: await readFile(keyPath), cert: await readFile(certPath) }, maxAgeDays: 365,
+    tls: { key: await readFile(keyPath), cert: await readFile(certPath) }, maxAgeDays: 365, copyAsMove,
     listenHost: '127.0.0.1', port: 0 });
   await once(server, 'listening');
   return { server, directory, places, actions, setFailNextMove: () => { failNextMove = true; } };
@@ -125,6 +125,8 @@ test('a canceled deletion and a failed provider move leave mail in its original 
     assert.match((await c.command('B3', 'UID STORE 1 -FLAGS (\\Deleted)')).at(-1), /^B3 OK/);
     assert.match((await c.command('B4', 'EXPUNGE')).at(-1), /^B4 OK/);
     assert.equal(f.places.get('m1'), 'inbox-id');
+    assert.match((await c.command('B4a', 'UID COPY 1 Trash')).at(-1), /^B4a NO/);
+    assert.equal(f.places.get('m1'), 'inbox-id');
     f.setFailNextMove();
     assert.match((await c.command('B5', 'UID MOVE 1 Archive')).at(-1), /^B5 NO/);
     assert.equal(f.places.get('m1'), 'inbox-id');
@@ -140,6 +142,28 @@ test('a canceled deletion and a failed provider move leave mail in its original 
     const expunged = await c.command('B13', 'EXPUNGE');
     assert.ok(expunged.includes('* 2 EXPUNGE'));
     assert.equal(f.places.get('m2'), 'trash-id');
+    assert.equal(f.places.get('m1'), 'inbox-id');
+  } finally {
+    c.close();
+    await new Promise((resolve) => f.server.close(resolve));
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('opt-in Apple Mail compatibility maps COPY to provider MOVE without deleting another message', async () => {
+  const f = await fixture(true);
+  const c = await connect(f.server.address().port);
+  try {
+    await c.command('C1', 'SELECT INBOX');
+    const result = await c.command('C2', 'UID COPY 2 Trash');
+    assert.match(result.at(-1), /^C2 OK/);
+    assert.ok(result.includes('* 2 EXPUNGE'));
+    assert.equal(f.places.get('m2'), 'trash-id');
+    assert.equal(f.places.get('m1'), 'inbox-id');
+    assert.equal(f.places.get('m3'), 'inbox-id');
+    assert.ok((await c.command('C3', 'SELECT Trash')).includes('* 1 EXISTS'));
+    await c.command('C4', 'EXAMINE INBOX');
+    assert.match((await c.command('C5', 'UID COPY 1 Trash')).at(-1), /^C5 NO/);
     assert.equal(f.places.get('m1'), 'inbox-id');
   } finally {
     c.close();

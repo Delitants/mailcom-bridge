@@ -5,9 +5,10 @@ import { startImap } from './imap.mjs';
 const addresses = (parsed) => parsed?.value?.map((value) => value.address).filter(Boolean) ?? [];
 
 export function startBridge({ accounts, authenticate, tls, maxAgeDays = 365,
-  readOnly = false, listenHost = '0.0.0.0', imapPort = 1993, smtpPort = 1587 }) {
+  readOnly = false, copyAsMove = process.env.BRIDGE_COPY_AS_MOVE === '1',
+  listenHost = '0.0.0.0', imapPort = 1993, smtpPort = 1587 }) {
   const byEmail = new Map(accounts.map((account) => [account.email.toLowerCase(), account]));
-  const imap = startImap({ accounts, authenticate, tls, maxAgeDays, readOnly, listenHost, port: imapPort });
+  const imap = startImap({ accounts, authenticate, tls, maxAgeDays, readOnly, copyAsMove, listenHost, port: imapPort });
   const smtp = new SMTPServer({
     secure: true, key: tls.key, cert: tls.cert, authMethods: ['PLAIN', 'LOGIN'],
     disabledCommands: ['STARTTLS'], size: 25 * 1024 * 1024,
