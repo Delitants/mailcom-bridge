@@ -1,0 +1,48 @@
+# mail.com IMAP/SMTP bridge
+
+An unofficial, self-hosted bridge for using a mail.com account with Apple Mail or another IMAP client. It reads mail through mail.com's mobile API and sends through the same API. One bridge can serve several accounts on the same IMAP and SMTP ports.
+
+## Install
+
+Install Docker Engine and the Docker Compose plugin, then run on Ubuntu, macOS, or another Docker host:
+
+```sh
+git clone https://github.com/Delitants/mailcom-bridge.git
+cd mailcom-bridge
+./scripts/install.sh
+```
+
+The installer asks where to bind the ports, creates a TLS certificate, and prompts for your mail.com address, regular login password, and a six-digit two-factor code if needed. It also asks how many days of mail to show; the default is **365**. Your mail.com password and two-factor code are used only during setup. Keep the bridge password printed at the end for your mail client.
+
+The default bind address is `127.0.0.1`. Choose the host's LAN IP during installation if another device needs to connect. If you use a custom hostname or IP, enter it as the certificate host so the certificate matches the address used by your mail client.
+
+## Mail client settings
+
+| | Incoming mail | Outgoing mail |
+| --- | --- | --- |
+| Server | Certificate host or LAN IP | Same |
+| Port | `1993` | `1587` |
+| Security | SSL/TLS | SSL/TLS (implicit TLS) |
+| Authentication | Password | Password |
+| Username | Full mail.com address | Same |
+| Password | Bridge password from setup | Same |
+
+The installer prints the self-signed certificate's SHA-256 fingerprint. Check it before trusting the certificate in your mail client. You can also use your own certificate and key by replacing `data/tls/cert.pem` and `data/tls/key.pem`, keeping them owner-only, then restarting the bridge.
+
+## Accounts and message age
+
+```sh
+./scripts/manage.sh add                    # add another mail.com account
+./scripts/manage.sh list                   # show configured accounts and age limit
+./scripts/manage.sh days 90                # show only the last 90 days
+./scripts/manage.sh days 0                 # show all mail
+./scripts/manage.sh reset-password you@mail.com
+```
+
+All accounts use the same server ports. Each has its own full-address username, bridge password, OAuth session, and UID index. The age limit applies to all folders and uses mail.com's received date. Older mail stays on mail.com; it is simply hidden from the IMAP view. Changing the limit does not delete mail.
+
+## What the bridge stores
+
+The bridge fetches message headers and bodies on demand and **does not store message copies**. The owner-only `data/` directory holds refreshable OAuth sessions, numeric IMAP UID metadata, the TLS key, and salted hashes of bridge passwords. Back it up privately. Mail clients may keep their own local caches.
+
+The bridge does not implement provider-side delete, move, or expunge. It supports read/unread flags and sending. IMAP IDLE checks for new mail every 15 seconds; mail.com does not provide this bridge with instant upstream push. The mobile API and login pages can change, so reauthentication or a bridge update may occasionally be needed. This project is not affiliated with mail.com.
