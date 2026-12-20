@@ -1,0 +1,10 @@
+.git
+.env
+data
+node_modules
+test
+scripts
+*.md
+*.log
+*.pem
+__pycache__

@@ -1,0 +1,21 @@
+services:
+  bridge:
+    build: .
+    image: mailcom-bridge:local
+    restart: unless-stopped
+    user: "${BRIDGE_UID:-1000}:${BRIDGE_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "${BRIDGE_BIND:-127.0.0.1}:${IMAP_PORT:-1993}:1993"
+      - "${BRIDGE_BIND:-127.0.0.1}:${SMTP_PORT:-1587}:1587"
+    environment:
+      - BRIDGE_DATA_DIR=/data
+      - BRIDGE_HOST=${BRIDGE_HOST:-127.0.0.1}
+    volumes:
+      - ./data:/data

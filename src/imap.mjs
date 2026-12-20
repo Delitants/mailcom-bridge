@@ -1,0 +1,481 @@
+import tls from 'node:tls';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import MailComposer from 'nodemailer/lib/mail-composer/index.js';
+import { normalizeMailId } from 'maildotcom-sdk';
+
+const capabilities = 'IMAP4rev1 IDLE NAMESPACE AUTH=PLAIN SPECIAL-USE';
+const flatten = (items) => items.flatMap((f) => [f, ...flatten(f.folders || [])]);
+const quote = (s) => '"' + String(s ?? '').replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll(/[\r\n]/g, ' ') + '"';
+const idOf = (m) => m.attribute?.mailIdentifier || normalizeMailId(m.mailURI);
+const atom = (s) => /^[A-Za-z0-9._+-]+$/.test(String(s)) ? String(s) : quote(s);
+const dateOf = (m) => { const n = Number(m.mailHeader?.date); return new Date(Number.isFinite(n) && n > 0 ? n : Date.now()); };
+const validTimestamp = (value) => { const n = Number(value); return Number.isFinite(n) && n > 0 ? n : undefined; };
+const internalDateOf = (m) => validTimestamp(m.attribute?.internalDate);
+const receivedDateOf = (m) => internalDateOf(m) ?? validTimestamp(m.mailHeader?.date);
+const imapDate = (d) => `${String(d.getUTCDate()).padStart(2, '0')}-${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()]}-${d.getUTCFullYear()} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')} +0000`;
+const safe = (s) => String(s ?? '').replace(/[\r\n]/g, ' ').replaceAll('"', "'").trim();
+const address = (a) => { const match = String(a ?? '').match(/<?([^<>\s@]+)@([^<>\s@]+)>?$/); return match ? `(NIL NIL ${quote(match[1])} ${quote(match[2])})` : 'NIL'; };
+const addressList = (a) => { const values = Array.isArray(a) ? a : a ? [a] : []; return values.length ? `(${values.map(address).join(' ')})` : 'NIL'; };
+const flags = (m) => `(${[m.attribute?.read && '\\Seen', m.attribute?.flagged && '\\Flagged'].filter(Boolean).join(' ')})`;
+const folderName = (f) => {
+  const type = f.attribute?.folderType?.toUpperCase();
+  if (type === 'INBOX') return 'INBOX';
+  if (type === 'SENT') return 'Sent';
+  if (type === 'DRAFTS') return 'Drafts';
+  if (type === 'TRASH') return 'Trash';
+  if (type === 'SPAM') return 'Junk';
+  return String(f.attribute?.folderFullname || f.attribute?.folderName || f.folderIdentifier).replace(/[\r\n]/g, ' ').replace(/^\/+|\/+$/g, '');
+};
+const special = (name) => ({ Sent: '\\Sent', Drafts: '\\Drafts', Trash: '\\Trash', Junk: '\\Junk' })[name] || '';
+const messageHeaders = (m, id) => {
+  const h = m.mailHeader || {};
+  const lines = [
+    ['Date', dateOf(m).toUTCString()], ['From', h.from || 'unknown@example.invalid'],
+    ['To', (h.to || []).join(', ')], ['Cc', (h.cc || []).join(', ')],
+    ['Subject', h.subject || ''], ['Message-ID', `<${createHash('sha256').update(id).digest('hex')}@mailcom-bridge.local>`],
+    ['MIME-Version', '1.0'], ['Content-Type', 'text/html; charset=utf-8'],
+  ];
+  return lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${safe(v)}\r\n`).join('');
+};
+const envelope = (m, id) => {
+  const h = m.mailHeader || {};
+  return `(${quote(dateOf(m).toUTCString())} ${quote(h.subject || '')} ${addressList(h.from)} ${addressList(h.from)} ${addressList(h.from)} ${addressList(h.to)} ${addressList(h.cc)} ${addressList(h.bcc)} NIL ${quote(`<${createHash('sha256').update(id).digest('hex')}@mailcom-bridge.local>`)})`;
+};
+const mailboxArg = (s) => { const t = s.trim(); return t.startsWith('"') ? (t.match(/^"((?:\\.|[^"])*)"/)?.[1] || '').replace(/\\(["\\])/g, '$1') : t.split(/\s+/)[0]; };
+const parseSet = (spec, max) => {
+  const ranges = String(spec).split(',').map((part) => part.split(':').map((n) => n === '*' ? max : Number(n)));
+  return (n) => ranges.some(([a, b]) => Number.isFinite(a) && Number.isFinite(b ?? a) && n >= Math.min(a, b ?? a) && n <= Math.max(a, b ?? a));
+};
+
+export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays = 365,
+  readOnly = process.env.BRIDGE_READ_ONLY === '1', listenHost = '0.0.0.0', port = 1993 }) {
+  const pollMs = Math.max(10_000, Number(process.env.BRIDGE_POLL_MS) || 15_000);
+  const diagnostic = process.env.BRIDGE_DIAG === '1';
+  if (!Number.isSafeInteger(maxAgeDays) || maxAgeDays < 0 || maxAgeDays > 36500) throw new Error('Invalid BRIDGE_MAX_AGE_DAYS');
+  const ageCutoff = () => maxAgeDays ? Date.now() - maxAgeDays * 86400000 : 0;
+  const inWindow = (message, cutoff) => !cutoff || (receivedDateOf(message) ?? Infinity) >= cutoff;
+  const byEmail = new Map(accounts.map((account) => [account.email.toLowerCase(), {
+    ...account, mailboxes: new Map(), loadingStates: new Map(), folderCache: undefined, folderCacheAt: 0,
+  }]));
+  async function folders(account, force = false) {
+    if (!force && account.folderCache && Date.now() - account.folderCacheAt < 60_000) return account.folderCache;
+    account.folderCache = flatten(await account.client.folders.list()).filter((f) => f.folderIdentifier).map((f) => ({ id: f.folderIdentifier, name: folderName(f) }));
+    account.folderCacheAt = Date.now();
+    return account.folderCache;
+  }
+  async function loadPage(account, folder, offset, amount) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { return await account.listPage(folder.id, offset, amount); }
+      catch (e) {
+        console.error(JSON.stringify({ event: 'imap-list-page-error', folder: folder.name, offset, attempt: attempt + 1, type: e.name, status: e.status }));
+        if (attempt === 2 || (e.status && e.status < 500)) throw e;
+        await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 1000));
+      }
+    }
+  }
+  async function saveIndex(state) {
+    const previous = state.saving?.catch(() => {}) || Promise.resolve();
+    state.saving = previous.then(async () => {
+      const data = JSON.stringify({ folderId: state.folderId, validity: state.validity, uidNext: state.uidNext, uids: [...state.byId.values()].map((row) => [row.id, row.uid]) });
+      const temporary = `${state.indexFile}.${process.pid}.tmp`;
+      await writeFile(temporary, data, { mode: 0o600 });
+      await rename(temporary, state.indexFile);
+    });
+    return state.saving;
+  }
+  async function folderState(account, folder) {
+    if (account.mailboxes.has(folder.id)) return account.mailboxes.get(folder.id);
+    if (account.loadingStates.has(folder.id)) return account.loadingStates.get(folder.id);
+    const loading = (async () => {
+      await mkdir(account.indexRoot, { recursive: true, mode: 0o700 });
+      const indexFile = join(account.indexRoot, `${createHash('sha256').update(folder.id).digest('hex')}.json`);
+      let saved;
+      try { saved = JSON.parse(await readFile(indexFile, 'utf8')); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (saved && (saved.folderId !== folder.id || !Number.isSafeInteger(saved.validity) || !Array.isArray(saved.uids))) throw new Error('Invalid IMAP UID index');
+      const byId = new Map((saved?.uids || []).map(([id, uid]) => [id, { id, uid }]));
+      const highest = [...byId.values()].reduce((max, row) => Math.max(max, row.uid), 0);
+      const state = { folderId: folder.id, indexFile, validity: saved?.validity || Math.floor(Date.now() / 1000), uidNext: Math.max(saved?.uidNext || 1, highest + 1), byId, rows: [], at: 0 };
+      account.mailboxes.set(folder.id, state);
+      if (!saved) await saveIndex(state);
+      return state;
+    })();
+    account.loadingStates.set(folder.id, loading);
+    try { return await loading; }
+    finally { account.loadingStates.delete(folder.id); }
+  }
+  async function refresh(account, folder, force = false) {
+    const state = await folderState(account, folder);
+    if (!force && Date.now() - state.at < 30_000) return state;
+    if (state.loading) return state.loading;
+    state.loading = (async () => {
+    const cutoff = ageCutoff();
+    const first = await loadPage(account, folder, 0, 1000);
+    const total = Math.max(0, Number(first.totalCount ?? first.mail?.length ?? 0));
+    if (total > 200000) throw new Error('Mailbox exceeds bridge limit');
+    let pages;
+    if (maxAgeDays) {
+      pages = [...(first.mail || [])];
+      let page = first.mail || [];
+      for (let offset = 1000; offset < total && page.length && (internalDateOf(page.at(-1)) ?? Infinity) >= cutoff; offset += 1000) {
+        page = (await loadPage(account, folder, offset, 1000)).mail || [];
+        pages.push(...page);
+      }
+    } else {
+      const offsets = [];
+      for (let offset = 1000; offset < total; offset += 1000) offsets.push(offset);
+      const batches = new Array(offsets.length);
+      let next = 0;
+      await Promise.all(Array.from({ length: Math.min(4, offsets.length) }, async () => {
+        while (next < offsets.length) {
+          const index = next++;
+          batches[index] = (await loadPage(account, folder, offsets[index], 1000)).mail || [];
+        }
+      }));
+      pages = [first.mail || [], ...batches].flat();
+    }
+    const seenIds = new Set();
+    const rows = [];
+    let added = 0;
+    for (const message of pages.reverse()) {
+      if (!inWindow(message, cutoff)) continue;
+      const id = idOf(message);
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      let row = state.byId.get(id);
+      if (!row) { row = { id, uid: state.uidNext++, message }; state.byId.set(id, row); added++; }
+      else row.message = message;
+      rows.push(row);
+    }
+    if (added) await saveIndex(state);
+    state.rows = rows.sort((left, right) => left.uid - right.uid);
+    state.providerCount = total;
+    state.headId = first.mail?.[0] ? idOf(first.mail[0]) : undefined;
+    state.at = Date.now();
+    state.headAt = state.at;
+    return state;
+    })();
+    try { return await state.loading; }
+    finally { state.loading = undefined; }
+  }
+  async function checkHead(account, folder) {
+    const state = account.mailboxes.get(folder.id);
+    if (!state) return refresh(account, folder);
+    if (state.loading) await state.loading;
+    if (state.headLoading) return state.headLoading;
+    if (Date.now() - (state.headAt || 0) < pollMs) return state;
+    state.headLoading = (async () => {
+      const page = await loadPage(account, folder, 0, 50);
+      const head = page.mail || [];
+      const total = Number(page.totalCount ?? head.length);
+      const oldProviderCount = state.providerCount ?? state.rows.length;
+      const oldHeadId = state.headId;
+      const anchor = oldHeadId ? head.findIndex((m) => idOf(m) === oldHeadId) : head.length;
+      if (total < oldProviderCount || (oldHeadId && anchor < 0) || (!oldHeadId && total > head.length) || (oldHeadId && oldProviderCount + anchor !== total)) {
+        return refresh(account, folder, true);
+      }
+      const cutoff = ageCutoff();
+      const newMessages = oldHeadId ? head.slice(0, anchor) : head;
+      let added = 0;
+      for (const message of newMessages.reverse()) {
+        if (!inWindow(message, cutoff)) continue;
+        const id = idOf(message);
+        let row = state.byId.get(id);
+        if (!row) { row = { id, uid: state.uidNext++, message }; state.byId.set(id, row); added++; }
+        else row.message = message;
+        if (!state.rows.some((existing) => existing.id === id)) state.rows.push(row);
+      }
+      if (added) await saveIndex(state);
+      for (const message of head) {
+        const row = state.byId.get(idOf(message));
+        if (row) row.message = message;
+      }
+      state.rows = state.rows.filter((row) => inWindow(row.message, cutoff)).sort((a, b) => a.uid - b.uid);
+      state.providerCount = total;
+      state.headId = head[0] ? idOf(head[0]) : undefined;
+      state.headAt = Date.now();
+      return state;
+    })();
+    try { return await state.headLoading; }
+    finally { state.headLoading = undefined; }
+  }
+  async function rawMessage(account, row) {
+    const m = row.message;
+    const h = m.mailHeader || {};
+    const html = await account.client.mail.getBody(row.id, { format: 'html', markRead: false });
+    const attachments = [];
+    for (const a of account.client.attachments.listFromMessage(m)) {
+      if (!a.attachmentURI) continue;
+      const downloaded = await account.client.attachments.download(row.id, a.attachmentURI);
+      attachments.push({ filename: downloaded.filename || a.filename || 'attachment', content: Buffer.from(downloaded.data), contentType: downloaded.contentType || a.contentType || 'application/octet-stream', cid: a.contentId || undefined });
+    }
+    return new MailComposer({
+      from: h.from || 'unknown@example.invalid', to: h.to || [], cc: h.cc || [], bcc: h.bcc || [],
+      subject: h.subject || '', date: dateOf(m),
+      messageId: `<${createHash('sha256').update(row.id).digest('hex')}@mailcom-bridge.local>`,
+      html, attachments,
+    }).compile().build();
+  }
+
+  const server = tls.createServer(credentials, (socket) => {
+    socket.setNoDelay(true);
+    const connectionId = Math.random().toString(36).slice(2, 9);
+    if (diagnostic) console.log(JSON.stringify({ event: 'imap-connect', connectionId }));
+    let input = '';
+    let queue = Promise.resolve();
+    let authenticated = false;
+    let account;
+    let selected;
+    let selectedFolder;
+    let selectedReadOnly = true;
+    let knownCount = 0;
+    let idleTag;
+    let idleTimer;
+    let plainTag;
+    const send = (s) => socket.write(s + '\r\n');
+    const ok = (tag, text = 'OK') => send(`${tag} OK ${text}`);
+    const no = (tag, text = 'Command failed') => send(`${tag} NO ${text}`);
+    const checkAuth = async (method, user, password) => {
+      const candidate = byEmail.get(String(user ?? '').trim().toLowerCase());
+      const allowed = Boolean(candidate && await authenticate(candidate, password));
+      account = allowed ? candidate : undefined;
+      if (diagnostic) console.log(JSON.stringify({ event: 'imap-auth', connectionId, method, result: allowed ? 'ok' : 'denied' }));
+      return allowed;
+    };
+    const current = () => { if (!authenticated || !account) throw new Error('Authenticate first'); if (!selected) throw new Error('Select a mailbox first'); };
+    async function write(data) {
+      if (socket.destroyed) throw new Error('IMAP connection closed');
+      if (socket.write(data)) return;
+      await new Promise((resolve, reject) => {
+        const cleanup = () => { socket.off('drain', drained); socket.off('close', closed); socket.off('error', failed); };
+        const drained = () => { cleanup(); resolve(); };
+        const closed = () => { cleanup(); reject(new Error('IMAP connection closed')); };
+        const failed = (error) => { cleanup(); reject(error); };
+        socket.once('drain', drained);
+        socket.once('close', closed);
+        socket.once('error', failed);
+      });
+    }
+    function finishIdle() { if (idleTimer) clearInterval(idleTimer); idleTimer = undefined; if (idleTag) { ok(idleTag, 'IDLE completed'); idleTag = undefined; } }
+    async function updateSelected() {
+      if (!selectedFolder) return;
+      selected = await checkHead(account, selectedFolder);
+      if (selected.rows.length < knownCount) {
+        send('* BYE Mailbox changed; reconnect');
+        socket.end();
+      } else if (selected.rows.length > knownCount) {
+        knownCount = selected.rows.length;
+        send(`* ${knownCount} EXISTS`);
+      }
+    }
+    async function command(line) {
+      if (plainTag) {
+        const tag = plainTag; plainTag = undefined;
+        const parts = Buffer.from(line, 'base64').toString('utf8').split('\0');
+        authenticated = await checkAuth('PLAIN', parts.at(-2), parts.at(-1));
+        return authenticated ? ok(tag, 'Authenticated') : no(tag, 'Authentication failed');
+      }
+      if (idleTag) { if (line.toUpperCase() === 'DONE') return finishIdle(); return; }
+      const match = line.match(/^([^\s]+)\s+([A-Za-z]+)(?:\s+(.*))?$/);
+      if (!match) return send('* BAD Invalid command');
+      const [, tag, verbRaw, args = ''] = match;
+      const verb = verbRaw.toUpperCase();
+      if (diagnostic && verb !== 'LOGIN' && verb !== 'AUTHENTICATE') console.log(JSON.stringify({ event: 'imap-command', connectionId, verb, uidOp: verb === 'UID' ? args.split(/\s+/, 1)[0]?.toUpperCase() : undefined }));
+      try {
+        if (verb === 'CAPABILITY') { send(`* CAPABILITY ${capabilities}`); return ok(tag); }
+        if (verb === 'NOOP') { if (authenticated && selectedFolder) await updateSelected(); return ok(tag); }
+        if (verb === 'LOGOUT') { send('* BYE Logging out'); ok(tag); socket.end(); return; }
+        if (verb === 'ID') { send('* ID ("name" "mailcom-bridge" "version" "0.2")'); return ok(tag); }
+        if (verb === 'LOGIN') {
+          if (authenticated) return no(tag, 'Already authenticated');
+          const parts = args.match(/^((?:"(?:\\.|[^"])*"|\S+))\s+((?:"(?:\\.|[^"])*"|\S+))$/);
+          if (!parts) return no(tag, 'Invalid login');
+          authenticated = await checkAuth('LOGIN', mailboxArg(parts[1]), mailboxArg(parts[2]));
+          return authenticated ? ok(tag, 'Authenticated') : no(tag, 'Authentication failed');
+        }
+        if (verb === 'AUTHENTICATE') {
+          if (authenticated) return no(tag, 'Already authenticated');
+          const parts = args.split(/\s+/);
+          if (parts[0]?.toUpperCase() !== 'PLAIN') return no(tag, 'Unsupported authentication');
+          if (parts[1]) {
+            const values = Buffer.from(parts[1], 'base64').toString('utf8').split('\0');
+            authenticated = await checkAuth('PLAIN', values.at(-2), values.at(-1));
+            return authenticated ? ok(tag, 'Authenticated') : no(tag, 'Authentication failed');
+          }
+          plainTag = tag; send('+'); return;
+        }
+        if (!authenticated || !account) return no(tag, 'Authenticate first');
+        if (verb === 'NAMESPACE') { send('* NAMESPACE (("" "/")) NIL NIL'); return ok(tag); }
+        if (verb === 'LIST' || verb === 'LSUB' || verb === 'XLIST') {
+          const pattern = mailboxArg(args.replace(/^((?:"(?:\\.|[^"])*"|\S+))\s+/, '')) || '*';
+          const names = await folders(account);
+          for (const f of names) {
+            if (pattern !== '*' && pattern !== '%' && pattern.toUpperCase() !== f.name.toUpperCase()) continue;
+            send(`* ${verb === 'LSUB' ? 'LSUB' : 'LIST'} (\\HasNoChildren${special(f.name) ? ' ' + special(f.name) : ''}) "/" ${quote(f.name)}`);
+          }
+          return ok(tag);
+        }
+        if (verb === 'SELECT' || verb === 'EXAMINE') {
+          const name = mailboxArg(args);
+          const folder = (await folders(account)).find((f) => f.name.toUpperCase() === name.toUpperCase());
+          if (!folder) return no(tag, 'Mailbox not found');
+          const selectStarted = Date.now();
+          selected = await refresh(account, folder);
+          selectedFolder = folder;
+          selectedReadOnly = readOnly || verb === 'EXAMINE';
+          knownCount = selected.rows.length;
+          if (diagnostic) console.log(JSON.stringify({ event: 'imap-select', connectionId, folder: folder.name, messages: knownCount, validity: selected.validity, seconds: (Date.now() - selectStarted) / 1000 }));
+          send('* FLAGS (\\Seen \\Flagged)');
+          send(`* OK [PERMANENTFLAGS ${selectedReadOnly ? '()' : '(\\Seen)'}]`);
+          send(`* ${selected.rows.length} EXISTS`);
+          send('* 0 RECENT');
+          send(`* OK [UIDVALIDITY ${selected.validity}]`);
+          send(`* OK [UIDNEXT ${selected.uidNext}]`);
+          const unseen = selected.rows.findIndex((r) => !r.message.attribute?.read);
+          if (unseen >= 0) send(`* OK [UNSEEN ${unseen + 1}]`);
+          return ok(tag, selectedReadOnly ? '[READ-ONLY] Selection completed' : '[READ-WRITE] SELECT completed');
+        }
+        if (verb === 'STATUS') {
+          const name = mailboxArg(args);
+          const folder = (await folders(account)).find((f) => f.name.toUpperCase() === name.toUpperCase());
+          if (!folder) return no(tag, 'Mailbox not found');
+          const s = await refresh(account, folder);
+          const values = args.match(/\(([^)]*)\)/)?.[1]?.toUpperCase().split(/\s+/) || [];
+          const properties = { MESSAGES: s.rows.length, RECENT: 0, UIDNEXT: s.uidNext, UIDVALIDITY: s.validity, UNSEEN: s.rows.filter((r) => !r.message.attribute?.read).length };
+          send(`* STATUS ${quote(folder.name)} (${values.filter((v) => v in properties).map((v) => `${v} ${properties[v]}`).join(' ')})`);
+          return ok(tag);
+        }
+        if (verb === 'IDLE') {
+          idleTag = tag; send('+ idling');
+          idleTimer = setInterval(() => { queue = queue.then(updateSelected).catch((e) => console.error(JSON.stringify({ event: 'imap-idle-error', type: e.name }))); }, pollMs);
+          return;
+        }
+        if (verb === 'CLOSE' || verb === 'UNSELECT') { selected = undefined; selectedFolder = undefined; selectedReadOnly = true; knownCount = 0; return ok(tag); }
+        const uidMatch = verb === 'UID' && args.match(/^([A-Za-z]+)\s+(.*)$/);
+        const op = uidMatch ? uidMatch[1].toUpperCase() : verb;
+        const rest = uidMatch ? uidMatch[2] : args;
+        const byUid = Boolean(uidMatch);
+        if (['SEARCH', 'FETCH', 'STORE', 'CHECK'].includes(op)) current();
+        if (op === 'CHECK') return ok(tag);
+        if (op === 'SEARCH') {
+          const criteria = rest.toUpperCase().replace(/^CHARSET\s+\S+\s+/, '');
+          let rows = selected.rows;
+          if (/\bUNSEEN\b/.test(criteria)) rows = rows.filter((r) => !r.message.attribute?.read);
+          if (/\bSEEN\b/.test(criteria) && !/\bUNSEEN\b/.test(criteria)) rows = rows.filter((r) => r.message.attribute?.read);
+          const uidSet = criteria.match(/\bUID\s+([\d*:,.]+)/)?.[1];
+          if (uidSet) { const include = parseSet(uidSet, selected.uidNext - 1); rows = rows.filter((r) => include(r.uid)); }
+          send(`* SEARCH ${rows.map((r) => byUid ? r.uid : selected.rows.indexOf(r) + 1).join(' ')}`.trimEnd());
+          return ok(tag);
+        }
+        if (op === 'FETCH') {
+          const parts = rest.match(/^([^\s]+)\s+([\s\S]+)$/);
+          if (!parts) return no(tag, 'Invalid FETCH');
+          const max = byUid ? selected.uidNext - 1 : selected.rows.length;
+          const include = parseSet(parts[1], max);
+          const request = parts[2].replace(/^\(|\)$/g, '').toUpperCase();
+          const bodyTokens = [...request.matchAll(/BODY(?:\.PEEK)?\[([^\]]*)\](?:<([0-9]+)(?:\.([0-9]+))?>)?|(?<![A-Z0-9_.])RFC822(?:\.HEADER|\.TEXT)?(?![A-Z0-9_.])/g)];
+          const wantUid = byUid || /\bUID\b/.test(request);
+          const wantFlags = /\bFLAGS\b/.test(request) || request === 'ALL' || request === 'FAST' || request === 'FULL';
+          const wantDate = /\bINTERNALDATE\b/.test(request) || request === 'ALL' || request === 'FULL';
+          const wantSize = /\bRFC822\.SIZE\b/.test(request) || request === 'ALL' || request === 'FAST' || request === 'FULL';
+          const wantEnvelope = /\bENVELOPE\b/.test(request) || request === 'ALL' || request === 'FULL';
+          const wantStructure = /\bBODYSTRUCTURE\b/.test(request) || request === 'FULL';
+          const matching = selected.rows.reduce((count, row, index) => count + Number(include(byUid ? row.uid : index + 1)), 0);
+          const fetchStarted = Date.now();
+          if (diagnostic) console.log(JSON.stringify({ event: 'imap-fetch-start', connectionId, matching, request: request.slice(0, 220) }));
+          for (let i = 0; i < selected.rows.length; i++) {
+            const row = selected.rows[i];
+            if (!include(byUid ? row.uid : i + 1)) continue;
+            const m = row.message;
+            const items = [];
+            if (wantUid) items.push(`UID ${row.uid}`);
+            if (wantFlags) items.push(`FLAGS ${flags(m)}`);
+            if (wantDate) items.push(`INTERNALDATE ${quote(imapDate(dateOf(m)))}`);
+            if (wantSize) items.push(`RFC822.SIZE ${Number(m.attribute?.size || m.attribute?.estimatedSize || m.size || 1024)}`);
+            if (wantEnvelope) items.push(`ENVELOPE ${envelope(m, row.id)}`);
+            if (wantStructure) items.push('BODYSTRUCTURE ("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "8BIT" 0 0)');
+            const literals = [];
+            let raw;
+            for (const token of bodyTokens) {
+              const whole = token[0];
+              const section = token[1]?.toUpperCase();
+              let data;
+              if (section?.startsWith('HEADER.FIELDS')) {
+                const fields = section.match(/\(([^)]*)\)/)?.[1]?.split(/\s+/) || [];
+                const all = messageHeaders(m, row.id);
+                data = Buffer.from(all.split('\r\n').filter((line) => fields.some((field) => line.toUpperCase().startsWith(field + ':'))).join('\r\n') + '\r\n\r\n');
+              } else if (section === 'HEADER' || whole === 'RFC822.HEADER') {
+                data = Buffer.from(messageHeaders(m, row.id) + '\r\n');
+              } else {
+                raw ||= await rawMessage(account, row);
+                if (section === 'TEXT' || whole === 'RFC822.TEXT') {
+                  const n = raw.indexOf('\r\n\r\n');
+                  data = n >= 0 ? raw.subarray(n + 4) : raw;
+                } else data = raw;
+              }
+              const offset = Number(token[2] || 0);
+              if (token[3]) data = data.subarray(offset, offset + Number(token[3]));
+              else if (token[2]) data = data.subarray(offset);
+              const name = whole.startsWith('RFC822') ? whole : `BODY[${token[1] || ''}]${token[2] ? `<${offset}>` : ''}`;
+              literals.push({ name, data });
+            }
+            const response = [Buffer.from(`* ${i + 1} FETCH (${items.join(' ')}${items.length && literals.length ? ' ' : ''}`)];
+            for (let j = 0; j < literals.length; j++) {
+              const { name, data } = literals[j];
+              response.push(Buffer.from(`${name} {${data.length}}\r\n`), data);
+              if (j < literals.length - 1) response.push(Buffer.from(' '));
+            }
+            response.push(Buffer.from(')\r\n'));
+            await write(Buffer.concat(response));
+          }
+          if (diagnostic) console.log(JSON.stringify({ event: 'imap-fetch-done', connectionId, matching, seconds: (Date.now() - fetchStarted) / 1000 }));
+          return ok(tag);
+        }
+        if (op === 'STORE') {
+          if (selectedReadOnly) return no(tag, 'Mailbox is read-only');
+          const parts = rest.match(/^([^\s]+)\s+([+-]?FLAGS(?:\.SILENT)?)\s+\(?([^)]*)\)?$/i);
+          if (!parts) return no(tag, 'Invalid STORE');
+          const requestedFlags = parts[3].trim().split(/\s+/).filter(Boolean);
+          if (requestedFlags.some((flag) => flag.toUpperCase() !== '\\SEEN')) return no(tag, 'Unsupported flag');
+          const include = parseSet(parts[1], byUid ? selected.uidNext - 1 : selected.rows.length);
+          const seen = /\\Seen/i.test(parts[3]);
+          for (let i = 0; i < selected.rows.length; i++) {
+            const row = selected.rows[i];
+            if (!include(byUid ? row.uid : i + 1)) continue;
+            const before = Boolean(row.message.attribute?.read);
+            const after = parts[2].startsWith('+') ? before || seen : parts[2].startsWith('-') ? before && !seen : seen;
+            if (after !== before) {
+              await (after ? account.client.actions.markRead(row.id) : account.client.actions.markUnread(row.id));
+              row.message.attribute ||= {}; row.message.attribute.read = after;
+            }
+            if (!/\.SILENT/i.test(parts[2])) send(`* ${i + 1} FETCH (FLAGS ${flags(row.message)}${byUid ? ` UID ${row.uid}` : ''})`);
+          }
+          return ok(tag);
+        }
+        return no(tag, 'Unsupported command');
+      } catch (e) {
+        console.error(JSON.stringify({ event: 'imap-error', command: verb, type: e.name, status: e.status }));
+        return no(tag, 'Remote mailbox unavailable');
+      }
+    }
+    socket.setTimeout(15 * 60_000, () => socket.end());
+    socket.on('error', () => {});
+    socket.on('close', () => { if (idleTimer) clearInterval(idleTimer); if (diagnostic) console.log(JSON.stringify({ event: 'imap-close', connectionId })); });
+    socket.on('data', (data) => {
+      input += data.toString('utf8');
+      if (input.length > 65536) { socket.end('* BYE Command too long\r\n'); return; }
+      let end;
+      while ((end = input.indexOf('\r\n')) >= 0) {
+        const line = input.slice(0, end);
+        input = input.slice(end + 2);
+        queue = queue.then(() => command(line)).catch((e) => console.error(JSON.stringify({ event: 'imap-command-error', type: e.name })));
+      }
+    });
+    send(`* OK [CAPABILITY ${capabilities}] mail.com pass-through bridge ready`);
+  });
+  server.on('tlsClientError', (error) => console.error(JSON.stringify({ event: 'imap-tls-error', code: error.code })));
+  server.listen(port, listenHost, () => console.log(`IMAP TLS listening on ${server.address().port}`));
+  return server;
+}
