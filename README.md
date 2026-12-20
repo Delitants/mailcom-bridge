@@ -43,6 +43,6 @@ All accounts use the same server ports. Each has its own full-address username, 
 
 ## What the bridge stores
 
-The bridge fetches message headers and bodies on demand and **does not store message copies**. The owner-only `data/` directory holds refreshable OAuth sessions, numeric IMAP UID metadata, the TLS key, and salted hashes of bridge passwords. Back it up privately. Mail clients may keep their own local caches.
+The bridge fetches message headers and bodies on demand and **does not store message copies on disk**. To handle Apple's chunked reads, it can hold up to 32 MiB of message data per IMAP connection in memory for at most two minutes. The owner-only `data/` directory holds refreshable OAuth sessions, numeric IMAP UID metadata, the TLS key, and salted hashes of bridge passwords. Back it up privately. Mail clients may keep their own local caches.
 
 The bridge does not implement provider-side delete, move, or expunge. It supports read/unread flags and sending. IMAP IDLE checks for new mail every 15 seconds; mail.com does not provide this bridge with instant upstream push. The mobile API and login pages can change, so reauthentication or a bridge update may occasionally be needed. This project is not affiliated with mail.com.

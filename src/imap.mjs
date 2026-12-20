@@ -225,6 +225,41 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
     if (diagnostic) console.log(JSON.stringify({ event: 'imap-connect', connectionId }));
     let input = '';
     let queue = Promise.resolve();
+    const partialCache = new Map();
+    let partialCacheBytes = 0;
+    const cacheLimit = 32 * 1024 * 1024;
+    const removePartial = (id) => {
+      const entry = partialCache.get(id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      partialCache.delete(id);
+      partialCacheBytes -= entry.data.length;
+    };
+    const clearPartialCache = () => { for (const id of partialCache.keys()) removePartial(id); };
+    const rememberPartial = (id, data) => {
+      const entry = { data };
+      entry.timer = setTimeout(() => { if (partialCache.get(id) === entry) removePartial(id); }, 120_000);
+      entry.timer.unref();
+      partialCache.set(id, entry);
+      partialCacheBytes += data.length;
+    };
+    async function messageForFetch(row, partial) {
+      const cached = partialCache.get(row.id);
+      if (cached) {
+        removePartial(row.id);
+        rememberPartial(row.id, cached.data);
+        return cached.data;
+      }
+      const data = await rawMessage(account, row);
+      if (partial && data.length <= cacheLimit) {
+        while (partialCache.size >= 4 || partialCacheBytes + data.length > cacheLimit) {
+          const oldest = partialCache.keys().next().value;
+          removePartial(oldest);
+        }
+        rememberPartial(row.id, data);
+      }
+      return data;
+    }
     let authenticated = false;
     let account;
     let selected;
@@ -322,6 +357,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           const folder = (await folders(account)).find((f) => f.name.toUpperCase() === name.toUpperCase());
           if (!folder) return no(tag, 'Mailbox not found');
           const selectStarted = Date.now();
+          clearPartialCache();
           selected = await refresh(account, folder);
           selectedFolder = folder;
           selectedReadOnly = readOnly || verb === 'EXAMINE';
@@ -352,7 +388,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           idleTimer = setInterval(() => { queue = queue.then(updateSelected).catch((e) => console.error(JSON.stringify({ event: 'imap-idle-error', type: e.name }))); }, pollMs);
           return;
         }
-        if (verb === 'CLOSE' || verb === 'UNSELECT') { selected = undefined; selectedFolder = undefined; selectedReadOnly = true; knownCount = 0; return ok(tag); }
+        if (verb === 'CLOSE' || verb === 'UNSELECT') { clearPartialCache(); selected = undefined; selectedFolder = undefined; selectedReadOnly = true; knownCount = 0; return ok(tag); }
         const uidMatch = verb === 'UID' && args.match(/^([A-Za-z]+)\s+(.*)$/);
         const op = uidMatch ? uidMatch[1].toUpperCase() : verb;
         const rest = uidMatch ? uidMatch[2] : args;
@@ -382,12 +418,11 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           const wantSize = /\bRFC822\.SIZE\b/.test(request) || request === 'ALL' || request === 'FAST' || request === 'FULL';
           const wantEnvelope = /\bENVELOPE\b/.test(request) || request === 'ALL' || request === 'FULL';
           const wantStructure = /\bBODYSTRUCTURE\b/.test(request) || request === 'FULL';
-          const matching = selected.rows.reduce((count, row, index) => count + Number(include(byUid ? row.uid : index + 1)), 0);
+          const matches = selected.rows.flatMap((row, index) => include(byUid ? row.uid : index + 1) ? [[row, index]] : []);
+          const matching = matches.length;
           const fetchStarted = Date.now();
           if (diagnostic) console.log(JSON.stringify({ event: 'imap-fetch-start', connectionId, matching, request: request.slice(0, 220) }));
-          for (let i = 0; i < selected.rows.length; i++) {
-            const row = selected.rows[i];
-            if (!include(byUid ? row.uid : i + 1)) continue;
+          async function buildFetch(row, i) {
             const m = row.message;
             const items = [];
             if (wantUid) items.push(`UID ${row.uid}`);
@@ -409,7 +444,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
               } else if (section === 'HEADER' || whole === 'RFC822.HEADER') {
                 data = Buffer.from(messageHeaders(m, row.id) + '\r\n');
               } else {
-                raw ||= await rawMessage(account, row);
+                raw ||= await messageForFetch(row, token[2] !== undefined);
                 if (section === 'TEXT' || whole === 'RFC822.TEXT') {
                   const n = raw.indexOf('\r\n\r\n');
                   data = n >= 0 ? raw.subarray(n + 4) : raw;
@@ -428,7 +463,21 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
               if (j < literals.length - 1) response.push(Buffer.from(' '));
             }
             response.push(Buffer.from(')\r\n'));
-            await write(Buffer.concat(response));
+            return Buffer.concat(response);
+          }
+          const pending = new Map();
+          let next = 0;
+          const start = (index) => {
+            const [row, position] = matches[index];
+            pending.set(index, buildFetch(row, position).then((data) => ({ data }), (error) => ({ error })));
+          };
+          while (next < Math.min(3, matches.length)) start(next++);
+          for (let index = 0; index < matches.length; index++) {
+            const result = await pending.get(index);
+            pending.delete(index);
+            if (result.error) throw result.error;
+            if (next < matches.length) start(next++);
+            await write(result.data);
           }
           if (diagnostic) console.log(JSON.stringify({ event: 'imap-fetch-done', connectionId, matching, seconds: (Date.now() - fetchStarted) / 1000 }));
           return ok(tag);
@@ -462,7 +511,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
     }
     socket.setTimeout(15 * 60_000, () => socket.end());
     socket.on('error', () => {});
-    socket.on('close', () => { if (idleTimer) clearInterval(idleTimer); if (diagnostic) console.log(JSON.stringify({ event: 'imap-close', connectionId })); });
+    socket.on('close', () => { if (idleTimer) clearInterval(idleTimer); clearPartialCache(); if (diagnostic) console.log(JSON.stringify({ event: 'imap-close', connectionId })); });
     socket.on('data', (data) => {
       input += data.toString('utf8');
       if (input.length > 65536) { socket.end('* BYE Command too long\r\n'); return; }

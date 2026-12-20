@@ -71,6 +71,17 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
     '-keyout', keyPath, '-out', certPath, '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], { stdio: 'ignore' });
   const a = fakeAccount('a@example.test', [0, 10, 400], join(directory, 'a-index'));
   const b = fakeAccount('b@example.test', [0, 400], join(directory, 'b-index'));
+  let activeBodyFetches = 0;
+  let peakBodyFetches = 0;
+  let bodyFetches = 0;
+  a.client.mail.getBody = async () => {
+    bodyFetches++;
+    activeBodyFetches++;
+    peakBodyFetches = Math.max(peakBodyFetches, activeBodyFetches);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    activeBodyFetches--;
+    return '<p>Fixture</p>';
+  };
   const servers = startBridge({ accounts: [a, b], authenticate: async (account, password) => password === `password-${account.email[0]}`,
     tls: { key: await readFile(keyPath), cert: await readFile(certPath) }, maxAgeDays: 365,
     listenHost: '127.0.0.1', imapPort: 0, smtpPort: 0 });
@@ -88,6 +99,16 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
       assert.equal(a.writes.length, 0);
       assert.match((await imapCommand(imapA, 'A4', 'LOGIN "b@example.test" "password-b"')).at(-1), /^A4 NO/);
       assert.ok((await imapCommand(imapA, 'A5', 'SELECT INBOX')).includes('* 2 EXISTS'));
+      assert.match((await imapCommand(imapA, 'A6', 'UID FETCH 1:2 (BODY.PEEK[])')).at(-1), /^A6 OK/);
+      assert.equal(bodyFetches, 2);
+      assert.equal(peakBodyFetches, 2);
+      assert.match((await imapCommand(imapA, 'A7', 'UID FETCH 1 (BODY.PEEK[TEXT]<0.10>)')).at(-1), /^A7 OK/);
+      assert.match((await imapCommand(imapA, 'A8', 'UID FETCH 1 (BODY.PEEK[TEXT]<10.10>)')).at(-1), /^A8 OK/);
+      assert.equal(bodyFetches, 3);
+      assert.match((await imapCommand(imapA, 'A9', 'CLOSE')).at(-1), /^A9 OK/);
+      assert.ok((await imapCommand(imapA, 'A10', 'SELECT INBOX')).includes('* 2 EXISTS'));
+      assert.match((await imapCommand(imapA, 'A11', 'UID FETCH 1 (BODY.PEEK[TEXT]<0.10>)')).at(-1), /^A11 OK/);
+      assert.equal(bodyFetches, 4);
     } finally { imapA.close(); }
     const imapB = await lineClient(imapPort);
     try {
