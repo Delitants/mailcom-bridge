@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import readline from 'node:readline';
 import { once } from 'node:events';
 import test from 'node:test';
 import tls from 'node:tls';
+import { startImap } from '../src/imap.mjs';
+import { MIME_REVISION } from '../src/mime.mjs';
 import { startBridge } from '../src/server.mjs';
 
 function fakeAccount(email, ages, indexRoot) {
@@ -100,6 +103,8 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
       assert.equal(a.writes.length, 0);
       assert.match((await imapCommand(imapA, 'A4', 'LOGIN "b@example.test" "password-b"')).at(-1), /^A4 NO/);
       assert.ok((await imapCommand(imapA, 'A5', 'SELECT INBOX')).includes('* 2 EXISTS'));
+      assert.match((await imapCommand(imapA, 'A5b', 'UID FETCH 1 (BODYSTRUCTURE)')).join(' '), /"TEXT" "HTML" .* "QUOTED-PRINTABLE"/);
+      assert.equal(bodyFetches, 0);
       assert.match((await imapCommand(imapA, 'A6', 'UID FETCH 1:2 (BODY.PEEK[])')).at(-1), /^A6 OK/);
       assert.equal(bodyFetches, 2);
       assert.equal(peakBodyFetches, 2);
@@ -146,4 +151,45 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
     ]);
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('MIME revision invalidates an old client cache once while preserving UIDs', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mailcom-bridge-revision-'));
+  const keyPath = join(directory, 'key.pem');
+  const certPath = join(directory, 'cert.pem');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-keyout', keyPath, '-out', certPath, '-subj', '/CN=localhost'], { stdio: 'ignore' });
+  const account = fakeAccount('owner@example.test', [0], join(directory, 'index'));
+  const folderId = 'owner@example.test-inbox';
+  const indexFile = join(account.indexRoot, `${createHash('sha256').update(folderId).digest('hex')}.json`);
+  await mkdir(account.indexRoot, { recursive: true });
+  await writeFile(indexFile, JSON.stringify({ folderId, validity: 1000, uidNext: 8,
+    uids: [['owner@example.test-0', 7]], deleted: [] }));
+  const tlsCredentials = { key: await readFile(keyPath), cert: await readFile(certPath) };
+  const select = async () => {
+    const server = startImap({ accounts: [account], authenticate: async (_, password) => password === 'test-password',
+      tls: tlsCredentials, listenHost: '127.0.0.1', port: 0 });
+    try {
+      await once(server, 'listening');
+      const client = await lineClient(server.address().port);
+      try {
+        await client.next();
+        assert.match((await imapCommand(client, 'A1', 'LOGIN "owner@example.test" "test-password"')).at(-1), /^A1 OK/);
+        const lines = await imapCommand(client, 'A2', 'SELECT INBOX');
+        const validity = Number(lines.join(' ').match(/\[UIDVALIDITY (\d+)\]/)?.[1]);
+        assert.ok(Number.isSafeInteger(validity));
+        assert.ok((await imapCommand(client, 'A3', 'UID SEARCH ALL')).includes('* SEARCH 7'));
+        return validity;
+      } finally { client.close(); }
+    } finally { await new Promise((resolve) => server.close(resolve)); }
+  };
+  try {
+    const upgradedValidity = await select();
+    assert.ok(upgradedValidity > 1000);
+    const saved = JSON.parse(await readFile(indexFile, 'utf8'));
+    assert.equal(saved.mimeRevision, MIME_REVISION);
+    assert.equal(saved.validity, upgradedValidity);
+    assert.deepEqual(saved.uids, [['owner@example.test-0', 7]]);
+    assert.equal(await select(), upgradedValidity);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

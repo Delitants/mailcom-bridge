@@ -2,8 +2,8 @@ import tls from 'node:tls';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { normalizeMailId } from 'maildotcom-sdk';
+import { MIME_REVISION, bodySection, composeMessage, describeMessage, headerFields } from './mime.mjs';
 
 const capabilities = 'IMAP4rev1 IDLE MOVE NAMESPACE AUTH=PLAIN SPECIAL-USE';
 const flatten = (items) => items.flatMap((f) => [f, ...flatten(f.folders || [])]);
@@ -15,7 +15,6 @@ const validTimestamp = (value) => { const n = Number(value); return Number.isFin
 const internalDateOf = (m) => validTimestamp(m.attribute?.internalDate);
 const receivedDateOf = (m) => internalDateOf(m) ?? validTimestamp(m.mailHeader?.date);
 const imapDate = (d) => `${String(d.getUTCDate()).padStart(2, '0')}-${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()]}-${d.getUTCFullYear()} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')} +0000`;
-const safe = (s) => String(s ?? '').replace(/[\r\n]/g, ' ').replaceAll('"', "'").trim();
 const address = (a) => { const match = String(a ?? '').match(/<?([^<>\s@]+)@([^<>\s@]+)>?$/); return match ? `(NIL NIL ${quote(match[1])} ${quote(match[2])})` : 'NIL'; };
 const addressList = (a) => { const values = Array.isArray(a) ? a : a ? [a] : []; return values.length ? `(${values.map(address).join(' ')})` : 'NIL'; };
 const flags = (m, deleted = false) => `(${[m.attribute?.read && '\\Seen', m.attribute?.flagged && '\\Flagged', deleted && '\\Deleted'].filter(Boolean).join(' ')})`;
@@ -29,16 +28,6 @@ const folderName = (f) => {
   return String(f.attribute?.folderFullname || f.attribute?.folderName || f.folderIdentifier).replace(/[\r\n]/g, ' ').replace(/^\/+|\/+$/g, '');
 };
 const special = (name) => ({ Sent: '\\Sent', Drafts: '\\Drafts', Trash: '\\Trash', Junk: '\\Junk' })[name] || '';
-const messageHeaders = (m, id) => {
-  const h = m.mailHeader || {};
-  const lines = [
-    ['Date', dateOf(m).toUTCString()], ['From', h.from || 'unknown@example.invalid'],
-    ['To', (h.to || []).join(', ')], ['Cc', (h.cc || []).join(', ')],
-    ['Subject', h.subject || ''], ['Message-ID', `<${createHash('sha256').update(id).digest('hex')}@mailcom-bridge.local>`],
-    ['MIME-Version', '1.0'], ['Content-Type', 'text/html; charset=utf-8'],
-  ];
-  return lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${safe(v)}\r\n`).join('');
-};
 const envelope = (m, id) => {
   const h = m.mailHeader || {};
   return `(${quote(dateOf(m).toUTCString())} ${quote(h.subject || '')} ${addressList(h.from)} ${addressList(h.from)} ${addressList(h.from)} ${addressList(h.to)} ${addressList(h.cc)} ${addressList(h.bcc)} NIL ${quote(`<${createHash('sha256').update(id).digest('hex')}@mailcom-bridge.local>`)})`;
@@ -86,7 +75,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
   async function saveIndex(state) {
     const previous = state.saving?.catch(() => {}) || Promise.resolve();
     state.saving = previous.then(async () => {
-      const data = JSON.stringify({ folderId: state.folderId, validity: state.validity, uidNext: state.uidNext,
+      const data = JSON.stringify({ folderId: state.folderId, validity: state.validity, mimeRevision: MIME_REVISION, uidNext: state.uidNext,
         uids: [...state.byId.values()].map((row) => [row.id, row.uid]), deleted: [...state.deleted] });
       const temporary = `${state.indexFile}.${process.pid}.tmp`;
       await writeFile(temporary, data, { mode: 0o600 });
@@ -105,12 +94,16 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
       catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (saved && (saved.folderId !== folder.id || !Number.isSafeInteger(saved.validity) || !Array.isArray(saved.uids) ||
         (saved.deleted !== undefined && !Array.isArray(saved.deleted)))) throw new Error('Invalid IMAP UID index');
+      if (saved?.mimeRevision > MIME_REVISION) throw new Error('IMAP UID index was written by a newer bridge');
+      const revisionChanged = Boolean(saved && saved.mimeRevision !== MIME_REVISION);
       const byId = new Map((saved?.uids || []).map(([id, uid]) => [id, { id, uid }]));
       const highest = [...byId.values()].reduce((max, row) => Math.max(max, row.uid), 0);
-      const state = { folderId: folder.id, indexFile, validity: saved?.validity || Math.floor(Date.now() / 1000),
+      const previousValidity = saved?.validity || Math.floor(Date.now() / 1000);
+      const state = { folderId: folder.id, indexFile,
+        validity: revisionChanged ? Math.max(previousValidity + 1, Math.floor(Date.now() / 1000)) : previousValidity,
         uidNext: Math.max(saved?.uidNext || 1, highest + 1), byId, deleted: new Set(saved?.deleted || []), rows: [], at: 0 };
       account.mailboxes.set(folder.id, state);
-      if (!saved) await saveIndex(state);
+      if (!saved || revisionChanged) await saveIndex(state);
       return state;
     })();
     account.loadingStates.set(folder.id, loading);
@@ -212,22 +205,21 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
     try { return await state.headLoading; }
     finally { state.headLoading = undefined; }
   }
+  const mimeInput = (row) => ({ id: row.id, mailHeader: row.message.mailHeader,
+    date: dateOf(row.message), estimatedSize: Number(row.message.attribute?.size) || 1024 });
+  const attachmentMetadata = (account, row) => account.client.attachments.listFromMessage(row.message)
+    .filter((item) => item.attachmentURI)
+    .map((item) => ({ ...item, filename: item.filename || 'attachment',
+      contentType: item.contentType || 'application/octet-stream', cid: item.contentId || undefined,
+      size: Number(item.size || item.attachmentSize) || undefined }));
   async function rawMessage(account, row) {
-    const m = row.message;
-    const h = m.mailHeader || {};
     const html = await account.client.mail.getBody(row.id, { format: 'html', markRead: false });
     const attachments = [];
-    for (const a of account.client.attachments.listFromMessage(m)) {
-      if (!a.attachmentURI) continue;
+    for (const a of attachmentMetadata(account, row)) {
       const downloaded = await account.client.attachments.download(row.id, a.attachmentURI);
-      attachments.push({ filename: downloaded.filename || a.filename || 'attachment', content: Buffer.from(downloaded.data), contentType: downloaded.contentType || a.contentType || 'application/octet-stream', cid: a.contentId || undefined });
+      attachments.push({ filename: a.filename, content: Buffer.from(downloaded.data), contentType: a.contentType, cid: a.cid });
     }
-    return new MailComposer({
-      from: h.from || 'unknown@example.invalid', to: h.to || [], cc: h.cc || [], bcc: h.bcc || [],
-      subject: h.subject || '', date: dateOf(m),
-      messageId: `<${createHash('sha256').update(row.id).digest('hex')}@mailcom-bridge.local>`,
-      html, attachments,
-    }).compile().build();
+    return composeMessage({ ...mimeInput(row), html, attachments });
   }
 
   const server = tls.createServer(credentials, (socket) => {
@@ -239,12 +231,13 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
     const partialCache = new Map();
     let partialCacheBytes = 0;
     const cacheLimit = 32 * 1024 * 1024;
+    const cacheCost = (data) => data.raw.length * 2;
     const removePartial = (id) => {
       const entry = partialCache.get(id);
       if (!entry) return;
       clearTimeout(entry.timer);
       partialCache.delete(id);
-      partialCacheBytes -= entry.data.length;
+      partialCacheBytes -= cacheCost(entry.data);
     };
     const clearPartialCache = () => { for (const id of partialCache.keys()) removePartial(id); };
     const rememberPartial = (id, data) => {
@@ -252,7 +245,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
       entry.timer = setTimeout(() => { if (partialCache.get(id) === entry) removePartial(id); }, 120_000);
       entry.timer.unref();
       partialCache.set(id, entry);
-      partialCacheBytes += data.length;
+      partialCacheBytes += cacheCost(data);
     };
     async function messageForFetch(row, partial) {
       const cached = partialCache.get(row.id);
@@ -262,8 +255,8 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
         return cached.data;
       }
       const data = await rawMessage(account, row);
-      if (partial && data.length <= cacheLimit) {
-        while (partialCache.size >= 4 || partialCacheBytes + data.length > cacheLimit) {
+      if (partial && cacheCost(data) <= cacheLimit) {
+        while (partialCache.size >= 4 || partialCacheBytes + cacheCost(data) > cacheLimit) {
           const oldest = partialCache.keys().next().value;
           removePartial(oldest);
         }
@@ -499,41 +492,47 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           async function buildFetch(row, i) {
             const m = row.message;
             const items = [];
+            let metadata;
+            const getMetadata = async () => {
+              metadata ||= describeMessage(mimeInput(row), attachmentMetadata(account, row));
+              return metadata;
+            };
             if (wantUid) items.push(`UID ${row.uid}`);
             if (wantFlags) items.push(`FLAGS ${flags(m, selected.deleted.has(row.id))}`);
             if (wantDate) items.push(`INTERNALDATE ${quote(imapDate(dateOf(m)))}`);
             if (wantSize) items.push(`RFC822.SIZE ${Number(m.attribute?.size || m.attribute?.estimatedSize || m.size || 1024)}`);
             if (wantEnvelope) items.push(`ENVELOPE ${envelope(m, row.id)}`);
-            if (wantStructure) items.push('BODYSTRUCTURE ("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "8BIT" 0 0)');
+            if (wantStructure) items.push(`BODYSTRUCTURE ${(await getMetadata()).structure}`);
             const literals = [];
-            let raw;
+            let message;
             for (const token of bodyTokens) {
               const whole = token[0];
               const section = token[1]?.toUpperCase();
               let data;
               if (section?.startsWith('HEADER.FIELDS')) {
                 const fields = section.match(/\(([^)]*)\)/)?.[1]?.split(/\s+/) || [];
-                const all = messageHeaders(m, row.id);
-                data = Buffer.from(all.split('\r\n').filter((line) => fields.some((field) => line.toUpperCase().startsWith(field + ':'))).join('\r\n') + '\r\n\r\n');
+                data = headerFields((await getMetadata()).header, fields);
               } else if (section === 'HEADER' || whole === 'RFC822.HEADER') {
-                data = Buffer.from(messageHeaders(m, row.id) + '\r\n');
+                data = (await getMetadata()).header;
               } else {
-                raw ||= await messageForFetch(row, token[2] !== undefined);
+                message ||= await messageForFetch(row, token[2] !== undefined);
                 if (section === 'TEXT' || whole === 'RFC822.TEXT') {
-                  const n = raw.indexOf('\r\n\r\n');
-                  data = n >= 0 ? raw.subarray(n + 4) : raw;
-                } else data = raw;
+                  data = await bodySection(message, 'TEXT');
+                } else if (section === undefined || whole === 'RFC822') data = message.raw;
+                else data = await bodySection(message, section);
               }
+              const name = whole.startsWith('RFC822') ? whole : `BODY[${token[1] || ''}]${token[2] ? `<${Number(token[2])}>` : ''}`;
+              if (data === undefined) { literals.push({ name, nil: true }); continue; }
               const offset = Number(token[2] || 0);
               if (token[3]) data = data.subarray(offset, offset + Number(token[3]));
               else if (token[2]) data = data.subarray(offset);
-              const name = whole.startsWith('RFC822') ? whole : `BODY[${token[1] || ''}]${token[2] ? `<${offset}>` : ''}`;
               literals.push({ name, data });
             }
             const response = [Buffer.from(`* ${i + 1} FETCH (${items.join(' ')}${items.length && literals.length ? ' ' : ''}`)];
             for (let j = 0; j < literals.length; j++) {
-              const { name, data } = literals[j];
-              response.push(Buffer.from(`${name} {${data.length}}\r\n`), data);
+              const { name, data, nil } = literals[j];
+              if (nil) response.push(Buffer.from(`${name} NIL`));
+              else response.push(Buffer.from(`${name} {${data.length}}\r\n`), data);
               if (j < literals.length - 1) response.push(Buffer.from(' '));
             }
             response.push(Buffer.from(')\r\n'));
