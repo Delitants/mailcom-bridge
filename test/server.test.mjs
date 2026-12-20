@@ -95,7 +95,8 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
       assert.match((await imapCommand(imapA, 'A1', 'LOGIN "a@example.test" "password-a"')).at(-1), /^A1 OK/);
       const selectedA = await imapCommand(imapA, 'A2', 'SELECT INBOX');
       assert.ok(selectedA.includes('* 2 EXISTS'));
-      assert.match((await imapCommand(imapA, 'A3', 'UID STORE 1:* +FLAGS (\\Deleted)')).at(-1), /^A3 NO/);
+      assert.match((await imapCommand(imapA, 'A3', 'UID STORE 1:* +FLAGS (\\Deleted)')).at(-1), /^A3 OK/);
+      assert.match((await imapCommand(imapA, 'A3b', 'UID STORE 1:* -FLAGS (\\Deleted)')).at(-1), /^A3b OK/);
       assert.equal(a.writes.length, 0);
       assert.match((await imapCommand(imapA, 'A4', 'LOGIN "b@example.test" "password-b"')).at(-1), /^A4 NO/);
       assert.ok((await imapCommand(imapA, 'A5', 'SELECT INBOX')).includes('* 2 EXISTS'));

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { normalizeMailId } from 'maildotcom-sdk';
 
-const capabilities = 'IMAP4rev1 IDLE NAMESPACE AUTH=PLAIN SPECIAL-USE';
+const capabilities = 'IMAP4rev1 IDLE MOVE NAMESPACE AUTH=PLAIN SPECIAL-USE';
 const flatten = (items) => items.flatMap((f) => [f, ...flatten(f.folders || [])]);
 const quote = (s) => '"' + String(s ?? '').replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll(/[\r\n]/g, ' ') + '"';
 const idOf = (m) => m.attribute?.mailIdentifier || normalizeMailId(m.mailURI);
@@ -18,7 +18,7 @@ const imapDate = (d) => `${String(d.getUTCDate()).padStart(2, '0')}-${['Jan','Fe
 const safe = (s) => String(s ?? '').replace(/[\r\n]/g, ' ').replaceAll('"', "'").trim();
 const address = (a) => { const match = String(a ?? '').match(/<?([^<>\s@]+)@([^<>\s@]+)>?$/); return match ? `(NIL NIL ${quote(match[1])} ${quote(match[2])})` : 'NIL'; };
 const addressList = (a) => { const values = Array.isArray(a) ? a : a ? [a] : []; return values.length ? `(${values.map(address).join(' ')})` : 'NIL'; };
-const flags = (m) => `(${[m.attribute?.read && '\\Seen', m.attribute?.flagged && '\\Flagged'].filter(Boolean).join(' ')})`;
+const flags = (m, deleted = false) => `(${[m.attribute?.read && '\\Seen', m.attribute?.flagged && '\\Flagged', deleted && '\\Deleted'].filter(Boolean).join(' ')})`;
 const folderName = (f) => {
   const type = f.attribute?.folderType?.toUpperCase();
   if (type === 'INBOX') return 'INBOX';
@@ -47,6 +47,13 @@ const mailboxArg = (s) => { const t = s.trim(); return t.startsWith('"') ? (t.ma
 const parseSet = (spec, max) => {
   const ranges = String(spec).split(',').map((part) => part.split(':').map((n) => n === '*' ? max : Number(n)));
   return (n) => ranges.some(([a, b]) => Number.isFinite(a) && Number.isFinite(b ?? a) && n >= Math.min(a, b ?? a) && n <= Math.max(a, b ?? a));
+};
+const assertBatchSuccess = (result, id) => {
+  const outcomes = Object.entries(result || {});
+  if (outcomes.length !== 1 || normalizeMailId(outcomes[0][0]) !== id ||
+    !Number.isInteger(outcomes[0][1]?.status) || outcomes[0][1].status < 200 || outcomes[0][1].status >= 300) {
+    throw new Error('Mail action was not confirmed by provider');
+  }
 };
 
 export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays = 365,
@@ -78,7 +85,8 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
   async function saveIndex(state) {
     const previous = state.saving?.catch(() => {}) || Promise.resolve();
     state.saving = previous.then(async () => {
-      const data = JSON.stringify({ folderId: state.folderId, validity: state.validity, uidNext: state.uidNext, uids: [...state.byId.values()].map((row) => [row.id, row.uid]) });
+      const data = JSON.stringify({ folderId: state.folderId, validity: state.validity, uidNext: state.uidNext,
+        uids: [...state.byId.values()].map((row) => [row.id, row.uid]), deleted: [...state.deleted] });
       const temporary = `${state.indexFile}.${process.pid}.tmp`;
       await writeFile(temporary, data, { mode: 0o600 });
       await rename(temporary, state.indexFile);
@@ -94,10 +102,12 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
       let saved;
       try { saved = JSON.parse(await readFile(indexFile, 'utf8')); }
       catch (error) { if (error.code !== 'ENOENT') throw error; }
-      if (saved && (saved.folderId !== folder.id || !Number.isSafeInteger(saved.validity) || !Array.isArray(saved.uids))) throw new Error('Invalid IMAP UID index');
+      if (saved && (saved.folderId !== folder.id || !Number.isSafeInteger(saved.validity) || !Array.isArray(saved.uids) ||
+        (saved.deleted !== undefined && !Array.isArray(saved.deleted)))) throw new Error('Invalid IMAP UID index');
       const byId = new Map((saved?.uids || []).map(([id, uid]) => [id, { id, uid }]));
       const highest = [...byId.values()].reduce((max, row) => Math.max(max, row.uid), 0);
-      const state = { folderId: folder.id, indexFile, validity: saved?.validity || Math.floor(Date.now() / 1000), uidNext: Math.max(saved?.uidNext || 1, highest + 1), byId, rows: [], at: 0 };
+      const state = { folderId: folder.id, indexFile, validity: saved?.validity || Math.floor(Date.now() / 1000),
+        uidNext: Math.max(saved?.uidNext || 1, highest + 1), byId, deleted: new Set(saved?.deleted || []), rows: [], at: 0 };
       account.mailboxes.set(folder.id, state);
       if (!saved) await saveIndex(state);
       return state;
@@ -280,6 +290,39 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
       return allowed;
     };
     const current = () => { if (!authenticated || !account) throw new Error('Authenticate first'); if (!selected) throw new Error('Select a mailbox first'); };
+    const invalidateFolder = (folder) => {
+      const state = folder && account.mailboxes.get(folder.id);
+      if (state) { state.at = 0; state.headAt = 0; }
+    };
+    async function removeSelected(index, destination, reportExpunge) {
+      const row = selected.rows[index];
+      selected.rows.splice(index, 1);
+      selected.byId.delete(row.id);
+      selected.deleted.delete(row.id);
+      selected.providerCount = Math.max(0, (selected.providerCount ?? selected.rows.length + 1) - 1);
+      selected.at = 0;
+      selected.headAt = 0;
+      selected.headId = undefined;
+      removePartial(row.id);
+      invalidateFolder(destination);
+      await saveIndex(selected);
+      knownCount = selected.rows.length;
+      if (reportExpunge) send(`* ${index + 1} EXPUNGE`);
+    }
+    async function expunge(reportExpunge = true, uidSet) {
+      if (!selected.rows.some((row) => selected.deleted.has(row.id))) return;
+      const trash = selectedFolder.name === 'Trash';
+      const destination = trash ? undefined : (await folders(account)).find((f) => f.name === 'Trash');
+      if (!trash && !destination) throw new Error('Trash folder is unavailable');
+      const include = uidSet ? parseSet(uidSet, selected.uidNext - 1) : () => true;
+      for (let index = 0; index < selected.rows.length;) {
+        const row = selected.rows[index];
+        if (!selected.deleted.has(row.id) || !include(row.uid)) { index++; continue; }
+        if (trash) await account.client.actions.deletePermanent(row.id);
+        else assertBatchSuccess(await account.client.actions.moveToTrash(row.id), row.id);
+        await removeSelected(index, destination, reportExpunge);
+      }
+    }
     async function write(data) {
       if (socket.destroyed) throw new Error('IMAP connection closed');
       if (socket.write(data)) return;
@@ -363,8 +406,8 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           selectedReadOnly = readOnly || verb === 'EXAMINE';
           knownCount = selected.rows.length;
           if (diagnostic) console.log(JSON.stringify({ event: 'imap-select', connectionId, folder: folder.name, messages: knownCount, validity: selected.validity, seconds: (Date.now() - selectStarted) / 1000 }));
-          send('* FLAGS (\\Seen \\Flagged)');
-          send(`* OK [PERMANENTFLAGS ${selectedReadOnly ? '()' : '(\\Seen)'}]`);
+          send('* FLAGS (\\Seen \\Flagged \\Deleted)');
+          send(`* OK [PERMANENTFLAGS ${selectedReadOnly ? '()' : '(\\Seen \\Deleted)'}]`);
           send(`* ${selected.rows.length} EXISTS`);
           send('* 0 RECENT');
           send(`* OK [UIDVALIDITY ${selected.validity}]`);
@@ -388,13 +431,42 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           idleTimer = setInterval(() => { queue = queue.then(updateSelected).catch((e) => console.error(JSON.stringify({ event: 'imap-idle-error', type: e.name }))); }, pollMs);
           return;
         }
-        if (verb === 'CLOSE' || verb === 'UNSELECT') { clearPartialCache(); selected = undefined; selectedFolder = undefined; selectedReadOnly = true; knownCount = 0; return ok(tag); }
+        if (verb === 'CLOSE' || verb === 'UNSELECT') {
+          if (verb === 'CLOSE' && selected && !selectedReadOnly) await expunge(false);
+          clearPartialCache(); selected = undefined; selectedFolder = undefined; selectedReadOnly = true; knownCount = 0;
+          return ok(tag);
+        }
         const uidMatch = verb === 'UID' && args.match(/^([A-Za-z]+)\s+(.*)$/);
         const op = uidMatch ? uidMatch[1].toUpperCase() : verb;
         const rest = uidMatch ? uidMatch[2] : args;
         const byUid = Boolean(uidMatch);
-        if (['SEARCH', 'FETCH', 'STORE', 'CHECK'].includes(op)) current();
+        if (['SEARCH', 'FETCH', 'STORE', 'CHECK', 'MOVE', 'EXPUNGE'].includes(op)) current();
         if (op === 'CHECK') return ok(tag);
+        if (op === 'EXPUNGE') {
+          if (selectedReadOnly) return no(tag, 'Mailbox is read-only');
+          if (byUid && !/^\d[\d*:,.]*$/.test(rest)) return no(tag, 'Invalid UID set');
+          await expunge(true, byUid ? rest : undefined);
+          return ok(tag, 'EXPUNGE completed');
+        }
+        if (op === 'MOVE') {
+          if (selectedReadOnly) return no(tag, 'Mailbox is read-only');
+          const parts = rest.match(/^([^\s]+)\s+([\s\S]+)$/);
+          if (!parts) return no(tag, 'Invalid MOVE');
+          const destinationName = mailboxArg(parts[2]);
+          const destination = (await folders(account)).find((f) => f.name.toUpperCase() === destinationName.toUpperCase());
+          if (!destination) return no(tag, 'Mailbox not found');
+          if (destination.id === selectedFolder.id) return ok(tag, 'MOVE completed');
+          const include = parseSet(parts[1], byUid ? selected.uidNext - 1 : selected.rows.length);
+          const matchingIds = new Set(selected.rows.filter((row, index) => include(byUid ? row.uid : index + 1)).map((row) => row.id));
+          for (let index = 0; index < selected.rows.length;) {
+            const row = selected.rows[index];
+            if (!matchingIds.has(row.id)) { index++; continue; }
+            if (destination.name === 'Trash') assertBatchSuccess(await account.client.actions.moveToTrash(row.id), row.id);
+            else assertBatchSuccess(await account.client.actions.moveToFolder(row.id, destination.id), row.id);
+            await removeSelected(index, destination, true);
+          }
+          return ok(tag, 'MOVE completed');
+        }
         if (op === 'SEARCH') {
           const criteria = rest.toUpperCase().replace(/^CHARSET\s+\S+\s+/, '');
           let rows = selected.rows;
@@ -426,7 +498,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
             const m = row.message;
             const items = [];
             if (wantUid) items.push(`UID ${row.uid}`);
-            if (wantFlags) items.push(`FLAGS ${flags(m)}`);
+            if (wantFlags) items.push(`FLAGS ${flags(m, selected.deleted.has(row.id))}`);
             if (wantDate) items.push(`INTERNALDATE ${quote(imapDate(dateOf(m)))}`);
             if (wantSize) items.push(`RFC822.SIZE ${Number(m.attribute?.size || m.attribute?.estimatedSize || m.size || 1024)}`);
             if (wantEnvelope) items.push(`ENVELOPE ${envelope(m, row.id)}`);
@@ -487,19 +559,27 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           const parts = rest.match(/^([^\s]+)\s+([+-]?FLAGS(?:\.SILENT)?)\s+\(?([^)]*)\)?$/i);
           if (!parts) return no(tag, 'Invalid STORE');
           const requestedFlags = parts[3].trim().split(/\s+/).filter(Boolean);
-          if (requestedFlags.some((flag) => flag.toUpperCase() !== '\\SEEN')) return no(tag, 'Unsupported flag');
+          if (requestedFlags.some((flag) => !['\\SEEN', '\\DELETED'].includes(flag.toUpperCase()))) return no(tag, 'Unsupported flag');
           const include = parseSet(parts[1], byUid ? selected.uidNext - 1 : selected.rows.length);
-          const seen = /\\Seen/i.test(parts[3]);
+          const requested = new Set(requestedFlags.map((flag) => flag.toUpperCase()));
+          const nextFlag = (before, name) => parts[2].startsWith('+') ? before || requested.has(name)
+            : parts[2].startsWith('-') ? before && !requested.has(name) : requested.has(name);
           for (let i = 0; i < selected.rows.length; i++) {
             const row = selected.rows[i];
             if (!include(byUid ? row.uid : i + 1)) continue;
             const before = Boolean(row.message.attribute?.read);
-            const after = parts[2].startsWith('+') ? before || seen : parts[2].startsWith('-') ? before && !seen : seen;
+            const after = nextFlag(before, '\\SEEN');
             if (after !== before) {
               await (after ? account.client.actions.markRead(row.id) : account.client.actions.markUnread(row.id));
               row.message.attribute ||= {}; row.message.attribute.read = after;
             }
-            if (!/\.SILENT/i.test(parts[2])) send(`* ${i + 1} FETCH (FLAGS ${flags(row.message)}${byUid ? ` UID ${row.uid}` : ''})`);
+            const wasDeleted = selected.deleted.has(row.id);
+            const isDeleted = nextFlag(wasDeleted, '\\DELETED');
+            if (isDeleted !== wasDeleted) {
+              if (isDeleted) selected.deleted.add(row.id); else selected.deleted.delete(row.id);
+              await saveIndex(selected);
+            }
+            if (!/\.SILENT/i.test(parts[2])) send(`* ${i + 1} FETCH (FLAGS ${flags(row.message, isDeleted)}${byUid ? ` UID ${row.uid}` : ''})`);
           }
           return ok(tag);
         }
