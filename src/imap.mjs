@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { normalizeMailId } from 'maildotcom-sdk';
 import { simpleParser } from 'mailparser';
 import { MIME_REVISION, bodySection, composeMessage, describeMessage, headerFields } from './mime.mjs';
-import { matchesSavedSentCopy, sentCopyReceipt } from './sent-copy.mjs';
+import { matchesSavedCopy, rememberSavedCopy, savedCopyReceipt } from './saved-copy.mjs';
 
 const capabilities = 'IMAP4rev1 IDLE MOVE NAMESPACE AUTH=PLAIN SPECIAL-USE';
 const maxAppendBytes = 26 * 1024 * 1024;
@@ -53,6 +53,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
   listenHost = '0.0.0.0', port = 1993 }) {
   const pollMs = Math.max(10_000, Number(process.env.BRIDGE_POLL_MS) || 15_000);
   const diagnostic = process.env.BRIDGE_DIAG === '1';
+  const draftReceipts = new Map();
   if (!Number.isSafeInteger(maxAgeDays) || maxAgeDays < 0 || maxAgeDays > 36500) throw new Error('Invalid BRIDGE_MAX_AGE_DAYS');
   const ageCutoff = () => maxAgeDays ? Date.now() - maxAgeDays * 86400000 : 0;
   const inWindow = (message, cutoff) => !cutoff || (receivedDateOf(message) ?? Infinity) >= cutoff;
@@ -390,20 +391,37 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           if (!parts) return no(tag, 'Invalid APPEND');
           const folder = (await folders(account)).find((item) => item.name.toUpperCase() === mailboxArg(parts[1]).toUpperCase());
           if (!folder) return no(tag, 'Mailbox not found');
-          if (folder.name !== 'Sent') return no(tag, 'APPEND is supported only for Sent copies');
+          if (folder.name !== 'Sent' && folder.name !== 'Drafts') return no(tag, 'APPEND is supported only for Sent and Drafts');
           const parsed = await simpleParser(appendLiteral);
-          const receipt = sentCopyReceipt(sentReceipts, account.email, appendLiteral, parsed);
+          const receipts = folder.name === 'Sent' ? sentReceipts : draftReceipts;
+          const receipt = savedCopyReceipt(receipts, account.email, appendLiteral, parsed);
           let saved = false;
-          for (let attempt = 0; attempt < 3 && !saved; attempt++) {
+          const attempts = folder.name === 'Sent' ? 3 : 1;
+          for (let attempt = 0; attempt < attempts && !saved; attempt++) {
             const page = await loadPage(account, folder, 0, 100);
             const candidates = page.mail || [];
             if (receipt) saved = candidates.some((item) => idOf(item) === normalizeMailId(receipt.providerId));
             if (!saved) {
               for (const candidate of candidates) {
-                if (await matchesSavedSentCopy(parsed, candidate, account.client, account.email)) { saved = true; break; }
+                if (await matchesSavedCopy(parsed, candidate, account.client, account.email)) { saved = true; break; }
               }
             }
-            if (!saved && attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+            if (!saved && attempt + 1 < attempts) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+          }
+          if (!saved && folder.name === 'Drafts') {
+            const sender = parsed.from?.value?.[0]?.address;
+            if (sender && sender.toLowerCase() !== account.email) return no(tag, 'From address must match authenticated account');
+            const addresses = (field) => (field?.value || []).map((item) => item.address).filter(Boolean);
+            const attachments = (parsed.attachments || []).map((item) => ({
+              filename: item.filename || 'attachment', contentType: item.contentType, data: item.content,
+            }));
+            const htmlBody = parsed.html || `<pre>${String(parsed.text || '').replace(/[&<>]/g,
+              (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])}</pre>`;
+            const created = await account.client.drafts.create({ from: account.email, to: addresses(parsed.to),
+              cc: addresses(parsed.cc), bcc: addresses(parsed.bcc), subject: parsed.subject || '', htmlBody, attachments });
+            const createdId = created.attribute?.mailIdentifier || (created.mailURI && normalizeMailId(created.mailURI));
+            rememberSavedCopy(draftReceipts, account.email, appendLiteral, parsed, createdId);
+            saved = true;
           }
           if (!saved) return no(tag, 'Sent copy was not found on mail.com');
           invalidateFolder(folder);

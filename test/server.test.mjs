@@ -21,14 +21,16 @@ function fakeAccount(email, ages, indexRoot) {
   });
   const sent = [];
   const providerSent = [];
+  const providerDrafts = [];
   const writes = [];
   const client = {
     folders: { list: async () => [
       { folderIdentifier: `${email}-inbox`, attribute: { folderType: 'INBOX' } },
       { folderIdentifier: `${email}-sent`, attribute: { folderType: 'SENT' } },
+      { folderIdentifier: `${email}-drafts`, attribute: { folderType: 'DRAFTS' } },
     ] },
     mail: {
-      getBody: async (id) => providerSent.find((item) => item.attribute.mailIdentifier === id)?.body || '<p>Fixture</p>',
+      getBody: async (id) => [...providerSent, ...providerDrafts].find((item) => item.attribute.mailIdentifier === id)?.body || '<p>Fixture</p>',
       send: async (input) => {
         const id = `${email}-sent-${sent.length + 1}`;
         const date = Date.now();
@@ -38,15 +40,23 @@ function fakeAccount(email, ages, indexRoot) {
         return { messageId: id };
       },
     },
+    drafts: { create: async (input) => {
+      const id = `${email}-draft-${providerDrafts.length + 1}`;
+      const date = Date.now();
+      const message = { mailURI: id, attribute: { mailIdentifier: id, internalDate: date },
+        mailHeader: { from: email, to: input.to, cc: input.cc, subject: input.subject, date }, body: input.htmlBody };
+      providerDrafts.unshift(message);
+      return message;
+    } },
     attachments: { listFromMessage: () => [], download: async () => { throw new Error('Unexpected attachment'); } },
     actions: {
       markRead: async (id) => { writes.push(['read', id]); },
       markUnread: async (id) => { writes.push(['unread', id]); },
     },
   };
-  return { email, client, indexRoot, sent, writes,
+  return { email, client, indexRoot, sent, drafts: providerDrafts, writes,
     listPage: async (folderId, offset, amount) => {
-      const source = folderId.endsWith('-sent') ? providerSent : messages;
+      const source = folderId.endsWith('-sent') ? providerSent : folderId.endsWith('-drafts') ? providerDrafts : messages;
       return { mail: source.slice(offset, offset + amount), totalCount: source.length };
     } };
 }
@@ -170,8 +180,8 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
     try {
       await append.next();
       assert.match((await imapCommand(append, 'D1', 'LOGIN "a@example.test" "password-a"')).at(-1), /^D1 OK/);
-      const upload = async (tag, data) => {
-        append.send(`${tag} APPEND "Sent" (\\Seen) {${data.length}}`);
+      const upload = async (tag, data, folder = 'Sent') => {
+        append.send(`${tag} APPEND "${folder}" (\\Seen) {${data.length}}`);
         assert.match(await append.next(), /^\+ /);
         append.socket.write(data.subarray(0, 11));
         append.socket.write(data.subarray(11));
@@ -191,6 +201,16 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
       assert.ok(large.length > 65536);
       assert.match(await upload('D6', large), /^D6 NO Sent copy was not found/);
       assert.match((await imapCommand(append, 'D7', 'NOOP')).at(-1), /^D7 OK/);
+      assert.equal(a.sent.length, 1);
+      const draftRaw = Buffer.from('From: a@example.test\r\nTo: recipient@example.test\r\nSubject: Draft fixture\r\n\r\nDraft body');
+      assert.match(await upload('D8', draftRaw, 'Drafts'), /^D8 OK APPEND completed/);
+      assert.equal(a.drafts.length, 1);
+      assert.ok((await imapCommand(append, 'D9', 'SELECT Drafts')).includes('* 1 EXISTS'));
+      assert.match(await upload('D10', draftRaw, 'Drafts'), /^D10 OK APPEND completed/);
+      assert.equal(a.drafts.length, 1);
+      const revisedDraft = Buffer.from(draftRaw.toString().replace('Draft body', 'Revised draft body'));
+      assert.match(await upload('D11', revisedDraft, 'Drafts'), /^D11 OK APPEND completed/);
+      assert.equal(a.drafts.length, 2);
       assert.equal(a.sent.length, 1);
     } finally { append.close(); }
     const otherAccount = await lineClient(imapPort);

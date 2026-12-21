@@ -1,7 +1,7 @@
 import { SMTPServer } from 'smtp-server';
 import { simpleParser } from 'mailparser';
 import { startImap } from './imap.mjs';
-import { rememberSentCopy } from './sent-copy.mjs';
+import { rememberSavedCopy } from './saved-copy.mjs';
 
 const addresses = (parsed) => parsed?.value?.map((value) => value.address).filter(Boolean) ?? [];
 
@@ -42,7 +42,7 @@ export function startBridge({ accounts, authenticate, tls, maxAgeDays = 365,
           htmlBody: parsed.html || `<pre>${String(parsed.text || '').replace(/[&<>]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])}</pre>`,
           attachments,
         });
-        rememberSentCopy(sentReceipts, account.email, raw, parsed, submitted?.messageId);
+        rememberSavedCopy(sentReceipts, account.email, raw, parsed, submitted?.messageId);
         done();
       } catch (error) {
         console.error(JSON.stringify({ event: 'smtp-error', type: error.name, status: error.status }));

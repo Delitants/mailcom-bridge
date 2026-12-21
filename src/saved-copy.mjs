@@ -12,7 +12,7 @@ const visibleText = (html) => DomUtils.textContent(parseDocument(String(html || 
 const normalizedText = (value) => String(value || '').normalize('NFKC').replace(/\s+/g, '');
 const textOf = (parsed) => normalizedText(parsed.text || visibleText(parsed.html));
 
-export function sentCopyKeys(raw, parsed) {
+export function savedCopyKeys(raw, parsed) {
   const content = JSON.stringify({
     from: parsedAddresses(parsed.from), to: parsedAddresses(parsed.to), cc: parsedAddresses(parsed.cc),
     subject: parsed.subject || '', body: textOf(parsed),
@@ -21,30 +21,30 @@ export function sentCopyKeys(raw, parsed) {
   return [`raw:${digest(raw)}`, `content:${digest(content)}`];
 }
 
-export function rememberSentCopy(receipts, email, raw, parsed, providerId) {
+export function rememberSavedCopy(receipts, email, raw, parsed, providerId) {
   if (!providerId) return;
   const now = Date.now();
   for (const [key, receipt] of receipts) if (now - receipt.at > 3600_000) receipts.delete(key);
   const receipt = { providerId, at: now };
-  for (const key of sentCopyKeys(raw, parsed)) receipts.set(`${email.toLowerCase()}:${key}`, receipt);
+  for (const key of savedCopyKeys(raw, parsed)) receipts.set(`${email.toLowerCase()}:${key}`, receipt);
   while (receipts.size > 400) receipts.delete(receipts.keys().next().value);
 }
 
-export function sentCopyReceipt(receipts, email, raw, parsed) {
-  for (const key of sentCopyKeys(raw, parsed)) {
+export function savedCopyReceipt(receipts, email, raw, parsed) {
+  for (const key of savedCopyKeys(raw, parsed)) {
     const receipt = receipts.get(`${email.toLowerCase()}:${key}`);
     if (receipt && Date.now() - receipt.at <= 3600_000) return receipt;
   }
   return undefined;
 }
 
-export async function matchesSavedSentCopy(parsed, candidate, client, accountEmail) {
+export async function matchesSavedCopy(parsed, candidate, client, accountEmail) {
   const header = candidate.mailHeader || {};
-  const sentAt = Number(candidate.attribute?.internalDate || header.date);
-  if (!Number.isFinite(sentAt) || Math.abs(Date.now() - sentAt) > 24 * 3600_000) return false;
-  if (parsed.date && Math.abs(parsed.date.getTime() - sentAt) > 2 * 3600_000) return false;
+  const savedAt = Number(candidate.attribute?.internalDate || header.date);
+  if (!Number.isFinite(savedAt) || Math.abs(Date.now() - savedAt) > 24 * 3600_000) return false;
   if (String(header.subject || '') !== String(parsed.subject || '')) return false;
-  if (emailList(header.from)[0] !== accountEmail.toLowerCase() || parsedAddresses(parsed.from)[0] !== accountEmail.toLowerCase()) return false;
+  if (header.from && emailList(header.from)[0] !== accountEmail.toLowerCase()) return false;
+  if (parsed.from && parsedAddresses(parsed.from)[0] !== accountEmail.toLowerCase()) return false;
   if (JSON.stringify(emailList(header.to)) !== JSON.stringify(parsedAddresses(parsed.to))) return false;
   if (JSON.stringify(emailList(header.cc)) !== JSON.stringify(parsedAddresses(parsed.cc))) return false;
   const attachments = client.attachments.listFromMessage(candidate);
