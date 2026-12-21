@@ -49,6 +49,8 @@ An update that changes message formatting may make your mail client download the
 
 The bridge passes message moves and deletions to mail.com. Moving a message to another folder, including Trash, updates the mail.com mailbox. IMAP `\Deleted` marks a message for deletion; `EXPUNGE` or `CLOSE` moves it to Trash, or permanently deletes it when it is already in Trash. Read/unread flags and sending also update mail.com.
 
+When you send through the bridge, mail.com creates the Sent copy. The bridge confirms a mail client's `APPEND` to Sent against that existing copy, so saving Sent does not send a second message. Uploading unrelated messages through IMAP `APPEND` is not supported.
+
 Apple Mail on macOS may send `COPY` when you press Delete or Move, even though the bridge offers `MOVE`. During installation, you can opt in to **treat `COPY` as `MOVE`** so those actions reach mail.com. With this setting, a real **Copy To** action also moves the original message instead of duplicating it. It applies to every client using the bridge. To change it later, set `BRIDGE_COPY_AS_MOVE=1` or `0` in `.env` and run `docker compose up -d --no-build`.
 
 IMAP IDLE checks for new mail every 15 seconds; mail.com does not provide this bridge with instant upstream push. The mobile API and login pages can change, so reauthentication or a bridge update may occasionally be needed. This project is not affiliated with mail.com.

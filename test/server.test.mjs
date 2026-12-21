@@ -20,10 +20,24 @@ function fakeAccount(email, ages, indexRoot) {
       mailHeader: { from: 'sender@example.test', to: [email], subject: 'Fixture', date } };
   });
   const sent = [];
+  const providerSent = [];
   const writes = [];
   const client = {
-    folders: { list: async () => [{ folderIdentifier: `${email}-inbox`, attribute: { folderType: 'INBOX' } }] },
-    mail: { getBody: async () => '<p>Fixture</p>', send: async (input) => { sent.push(input); } },
+    folders: { list: async () => [
+      { folderIdentifier: `${email}-inbox`, attribute: { folderType: 'INBOX' } },
+      { folderIdentifier: `${email}-sent`, attribute: { folderType: 'SENT' } },
+    ] },
+    mail: {
+      getBody: async (id) => providerSent.find((item) => item.attribute.mailIdentifier === id)?.body || '<p>Fixture</p>',
+      send: async (input) => {
+        const id = `${email}-sent-${sent.length + 1}`;
+        const date = Date.now();
+        sent.push(input);
+        providerSent.unshift({ mailURI: id, attribute: { mailIdentifier: id, internalDate: date, read: true },
+          mailHeader: { from: email, to: input.to, cc: input.cc, subject: input.subject, date }, body: input.htmlBody });
+        return { messageId: id };
+      },
+    },
     attachments: { listFromMessage: () => [], download: async () => { throw new Error('Unexpected attachment'); } },
     actions: {
       markRead: async (id) => { writes.push(['read', id]); },
@@ -31,7 +45,10 @@ function fakeAccount(email, ages, indexRoot) {
     },
   };
   return { email, client, indexRoot, sent, writes,
-    listPage: async (folderId, offset, amount) => ({ mail: messages.slice(offset, offset + amount), totalCount: messages.length }) };
+    listPage: async (folderId, offset, amount) => {
+      const source = folderId.endsWith('-sent') ? providerSent : messages;
+      return { mail: source.slice(offset, offset + amount), totalCount: source.length };
+    } };
 }
 
 async function lineClient(port) {
@@ -74,10 +91,13 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
     '-keyout', keyPath, '-out', certPath, '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], { stdio: 'ignore' });
   const a = fakeAccount('a@example.test', [0, 10, 400], join(directory, 'a-index'));
   const b = fakeAccount('b@example.test', [0, 400], join(directory, 'b-index'));
+  const sentReceipts = new Map();
   let activeBodyFetches = 0;
   let peakBodyFetches = 0;
   let bodyFetches = 0;
-  a.client.mail.getBody = async () => {
+  const originalGetBody = a.client.mail.getBody;
+  a.client.mail.getBody = async (id, options) => {
+    if (String(id).includes('-sent-')) return originalGetBody(id, options);
     bodyFetches++;
     activeBodyFetches++;
     peakBodyFetches = Math.max(peakBodyFetches, activeBodyFetches);
@@ -86,7 +106,7 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
     return '<p>Fixture</p>';
   };
   const servers = startBridge({ accounts: [a, b], authenticate: async (account, password) => password === `password-${account.email[0]}`,
-    tls: { key: await readFile(keyPath), cert: await readFile(certPath) }, maxAgeDays: 365,
+    tls: { key: await readFile(keyPath), cert: await readFile(certPath) }, maxAgeDays: 365, sentReceipts,
     listenHost: '127.0.0.1', imapPort: 0, smtpPort: 0 });
   try {
     await Promise.all([once(servers.imap, 'listening'), once(servers.smtp.server, 'listening')]);
@@ -130,6 +150,7 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
     } finally { wrong.close(); }
 
     const smtp = await lineClient(smtpPort);
+    const raw = Buffer.from('From: a@example.test\r\nTo: recipient@example.test\r\nSubject: Fixture\r\n\r\nTest body');
     try {
       assert.equal((await smtpReply(smtp)).code, '220');
       smtp.send('EHLO localhost'); assert.equal((await smtpReply(smtp)).code, '250');
@@ -138,12 +159,50 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
       smtp.send('MAIL FROM:<a@example.test>'); assert.equal((await smtpReply(smtp)).code, '250');
       smtp.send('RCPT TO:<recipient@example.test>'); assert.equal((await smtpReply(smtp)).code, '250');
       smtp.send('DATA'); assert.equal((await smtpReply(smtp)).code, '354');
-      smtp.send('From: a@example.test\r\nTo: recipient@example.test\r\nSubject: Fixture\r\n\r\nTest body\r\n.');
+      smtp.socket.write(Buffer.concat([raw, Buffer.from('\r\n.\r\n')]));
       assert.equal((await smtpReply(smtp)).code, '250');
     } finally { smtp.close(); }
     assert.equal(a.sent.length, 1);
     assert.equal(b.sent.length, 0);
     assert.equal(a.sent[0].from, 'a@example.test');
+
+    const append = await lineClient(imapPort);
+    try {
+      await append.next();
+      assert.match((await imapCommand(append, 'D1', 'LOGIN "a@example.test" "password-a"')).at(-1), /^D1 OK/);
+      const upload = async (tag, data) => {
+        append.send(`${tag} APPEND "Sent" (\\Seen) {${data.length}}`);
+        assert.match(await append.next(), /^\+ /);
+        append.socket.write(data.subarray(0, 11));
+        append.socket.write(data.subarray(11));
+        append.socket.write('\r\n');
+        return append.next();
+      };
+      assert.match(await upload('D2', raw), /^D2 OK APPEND completed/);
+      assert.equal(a.sent.length, 1);
+      assert.ok((await imapCommand(append, 'D3', 'SELECT Sent')).includes('* 1 EXISTS'));
+      sentReceipts.clear();
+      const changedHeaders = Buffer.from(raw.toString().replace('Subject: Fixture', 'Subject: Fixture\r\nX-Client-Copy: yes'));
+      assert.match(await upload('D4', changedHeaders), /^D4 OK APPEND completed/);
+      assert.equal(a.sent.length, 1);
+      const otherBody = Buffer.from(raw.toString().replace('Test body', 'Different body'));
+      assert.match(await upload('D5', otherBody), /^D5 NO Sent copy was not found/);
+      const large = Buffer.from(raw.toString().replace('Test body', 'Long body '.repeat(8000)));
+      assert.ok(large.length > 65536);
+      assert.match(await upload('D6', large), /^D6 NO Sent copy was not found/);
+      assert.match((await imapCommand(append, 'D7', 'NOOP')).at(-1), /^D7 OK/);
+      assert.equal(a.sent.length, 1);
+    } finally { append.close(); }
+    const otherAccount = await lineClient(imapPort);
+    try {
+      await otherAccount.next();
+      assert.match((await imapCommand(otherAccount, 'E1', 'LOGIN "b@example.test" "password-b"')).at(-1), /^E1 OK/);
+      otherAccount.send(`E2 APPEND "Sent" {${raw.length}}`);
+      assert.match(await otherAccount.next(), /^\+ /);
+      otherAccount.socket.write(Buffer.concat([raw, Buffer.from('\r\n')]));
+      assert.match(await otherAccount.next(), /^E2 NO Sent copy was not found/);
+      assert.equal(b.sent.length, 0);
+    } finally { otherAccount.close(); }
   } finally {
     await Promise.all([
       new Promise((resolve) => servers.imap.close(resolve)),

@@ -3,9 +3,12 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { normalizeMailId } from 'maildotcom-sdk';
+import { simpleParser } from 'mailparser';
 import { MIME_REVISION, bodySection, composeMessage, describeMessage, headerFields } from './mime.mjs';
+import { matchesSavedSentCopy, sentCopyReceipt } from './sent-copy.mjs';
 
 const capabilities = 'IMAP4rev1 IDLE MOVE NAMESPACE AUTH=PLAIN SPECIAL-USE';
+const maxAppendBytes = 26 * 1024 * 1024;
 const flatten = (items) => items.flatMap((f) => [f, ...flatten(f.folders || [])]);
 const quote = (s) => '"' + String(s ?? '').replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll(/[\r\n]/g, ' ') + '"';
 const idOf = (m) => m.attribute?.mailIdentifier || normalizeMailId(m.mailURI);
@@ -46,7 +49,7 @@ const assertBatchSuccess = (result, id) => {
 };
 
 export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays = 365,
-  readOnly = process.env.BRIDGE_READ_ONLY === '1', copyAsMove = false,
+  readOnly = process.env.BRIDGE_READ_ONLY === '1', copyAsMove = false, sentReceipts = new Map(),
   listenHost = '0.0.0.0', port = 1993 }) {
   const pollMs = Math.max(10_000, Number(process.env.BRIDGE_POLL_MS) || 15_000);
   const diagnostic = process.env.BRIDGE_DIAG === '1';
@@ -226,8 +229,9 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
     socket.setNoDelay(true);
     const connectionId = Math.random().toString(36).slice(2, 9);
     if (diagnostic) console.log(JSON.stringify({ event: 'imap-connect', connectionId }));
-    let input = '';
+    let input = Buffer.alloc(0);
     let queue = Promise.resolve();
+    let pendingAppend;
     const partialCache = new Map();
     let partialCacheBytes = 0;
     const cacheLimit = 32 * 1024 * 1024;
@@ -342,7 +346,7 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
         send(`* ${knownCount} EXISTS`);
       }
     }
-    async function command(line) {
+    async function command(line, appendLiteral) {
       if (plainTag) {
         const tag = plainTag; plainTag = undefined;
         const parts = Buffer.from(line, 'base64').toString('utf8').split('\0');
@@ -379,6 +383,32 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
           plainTag = tag; send('+'); return;
         }
         if (!authenticated || !account) return no(tag, 'Authenticate first');
+        if (verb === 'APPEND') {
+          if (readOnly) return no(tag, 'Mailbox is read-only');
+          if (appendLiteral === undefined) return no(tag, 'APPEND requires a message literal');
+          const parts = args.match(/^((?:"(?:\\.|[^"])*"|\S+))(?:\s+\([^)]*\))?(?:\s+"(?:\\.|[^"])*")?\s+\{\d+\+?\}$/);
+          if (!parts) return no(tag, 'Invalid APPEND');
+          const folder = (await folders(account)).find((item) => item.name.toUpperCase() === mailboxArg(parts[1]).toUpperCase());
+          if (!folder) return no(tag, 'Mailbox not found');
+          if (folder.name !== 'Sent') return no(tag, 'APPEND is supported only for Sent copies');
+          const parsed = await simpleParser(appendLiteral);
+          const receipt = sentCopyReceipt(sentReceipts, account.email, appendLiteral, parsed);
+          let saved = false;
+          for (let attempt = 0; attempt < 3 && !saved; attempt++) {
+            const page = await loadPage(account, folder, 0, 100);
+            const candidates = page.mail || [];
+            if (receipt) saved = candidates.some((item) => idOf(item) === normalizeMailId(receipt.providerId));
+            if (!saved) {
+              for (const candidate of candidates) {
+                if (await matchesSavedSentCopy(parsed, candidate, account.client, account.email)) { saved = true; break; }
+              }
+            }
+            if (!saved && attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+          }
+          if (!saved) return no(tag, 'Sent copy was not found on mail.com');
+          invalidateFolder(folder);
+          return ok(tag, 'APPEND completed');
+        }
         if (verb === 'NAMESPACE') { send('* NAMESPACE (("" "/")) NIL NIL'); return ok(tag); }
         if (verb === 'LIST' || verb === 'LSUB' || verb === 'XLIST') {
           const pattern = mailboxArg(args.replace(/^((?:"(?:\\.|[^"])*"|\S+))\s+/, '')) || '*';
@@ -594,13 +624,48 @@ export function startImap({ accounts, authenticate, tls: credentials, maxAgeDays
     socket.on('error', () => {});
     socket.on('close', () => { if (idleTimer) clearInterval(idleTimer); clearPartialCache(); if (diagnostic) console.log(JSON.stringify({ event: 'imap-close', connectionId })); });
     socket.on('data', (data) => {
-      input += data.toString('utf8');
-      if (input.length > 65536) { socket.end('* BYE Command too long\r\n'); return; }
-      let end;
-      while ((end = input.indexOf('\r\n')) >= 0) {
-        const line = input.slice(0, end);
-        input = input.slice(end + 2);
-        queue = queue.then(() => command(line)).catch((e) => console.error(JSON.stringify({ event: 'imap-command-error', type: e.name })));
+      input = input.length ? Buffer.concat([input, data]) : data;
+      const enqueue = (line, literal) => {
+        queue = queue.then(() => command(line, literal)).catch((e) => console.error(JSON.stringify({ event: 'imap-command-error', type: e.name })));
+      };
+      for (;;) {
+        if (pendingAppend) {
+          if (pendingAppend.remaining) {
+            const count = Math.min(input.length, pendingAppend.remaining);
+            if (!count) return;
+            pendingAppend.chunks.push(input.subarray(0, count));
+            pendingAppend.remaining -= count;
+            input = input.subarray(count);
+            if (pendingAppend.remaining) return;
+          }
+          if (input.length < 2) return;
+          if (input[0] !== 13 || input[1] !== 10) { socket.end('* BAD Invalid APPEND literal framing\r\n'); return; }
+          input = input.subarray(2);
+          const append = pendingAppend;
+          pendingAppend = undefined;
+          enqueue(append.line, Buffer.concat(append.chunks, append.size));
+          continue;
+        }
+        const end = input.indexOf('\r\n');
+        if (end < 0) {
+          if (input.length > 65536) socket.end('* BYE Command too long\r\n');
+          return;
+        }
+        if (end > 65536) { socket.end('* BYE Command too long\r\n'); return; }
+        const line = input.subarray(0, end).toString('utf8');
+        input = input.subarray(end + 2);
+        const append = line.match(/^([^\s]+)\s+APPEND\s+.*\{(\d+)(\+)?\}$/i);
+        if (append) {
+          const size = Number(append[2]);
+          if (!Number.isSafeInteger(size) || size > maxAppendBytes) {
+            socket.end(`${append[1]} NO APPEND literal too large\r\n`);
+            return;
+          }
+          pendingAppend = { line, size, remaining: size, chunks: [] };
+          if (!append[3]) send('+ Ready for literal data');
+          continue;
+        }
+        enqueue(line);
       }
     });
     send(`* OK [CAPABILITY ${capabilities}] mail.com pass-through bridge ready`);
