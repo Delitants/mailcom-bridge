@@ -54,7 +54,7 @@ function fakeAccount(email, ages, indexRoot) {
       markUnread: async (id) => { writes.push(['unread', id]); },
     },
   };
-  return { email, client, indexRoot, sent, drafts: providerDrafts, writes,
+  return { email, client, indexRoot, sent, sentMessages: providerSent, drafts: providerDrafts, writes,
     listPage: async (folderId, offset, amount) => {
       const source = folderId.endsWith('-sent') ? providerSent : folderId.endsWith('-drafts') ? providerDrafts : messages;
       return { mail: source.slice(offset, offset + amount), totalCount: source.length };
@@ -200,6 +200,25 @@ test('two accounts share IMAP and SMTP ports without sharing mail or authority',
       const large = Buffer.from(raw.toString().replace('Test body', 'Long body '.repeat(8000)));
       assert.ok(large.length > 65536);
       assert.match(await upload('D6', large), /^D6 NO Sent copy was not found/);
+      const multipartHtml = '<p>Rendered <strong>reply</strong> with quoted history.</p>';
+      const multipartDate = Date.now();
+      a.sentMessages.unshift({ mailURI: 'a@example.test-sent-multipart',
+        attribute: { mailIdentifier: 'a@example.test-sent-multipart', internalDate: multipartDate },
+        mailHeader: { from: a.email, to: ['recipient@example.test'], cc: [], subject: 'Multipart reply', date: multipartDate },
+        body: multipartHtml });
+      const multipart = Buffer.from([
+        'From: a@example.test', 'To: recipient@example.test', 'Subject: Multipart reply',
+        'MIME-Version: 1.0', 'Content-Type: multipart/alternative; boundary="alt"', '',
+        '--alt', 'Content-Type: text/plain; charset=utf-8', '',
+        'A plain version with different quoted history.',
+        '--alt', 'Content-Type: text/html; charset=utf-8', '', multipartHtml,
+        '--alt--', '',
+      ].join('\r\n'));
+      sentReceipts.clear();
+      assert.match(await upload('D6b', multipart), /^D6b OK APPEND completed/);
+      assert.equal(a.sent.length, 1);
+      const differentHtml = Buffer.from(multipart.toString().replace(multipartHtml, '<p>Different rendered reply.</p>'));
+      assert.match(await upload('D6c', differentHtml), /^D6c NO Sent copy was not found/);
       assert.match((await imapCommand(append, 'D7', 'NOOP')).at(-1), /^D7 OK/);
       assert.equal(a.sent.length, 1);
       const draftRaw = Buffer.from('From: a@example.test\r\nTo: recipient@example.test\r\nSubject: Draft fixture\r\n\r\nDraft body');

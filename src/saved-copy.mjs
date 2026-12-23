@@ -10,7 +10,9 @@ const emailList = (value) => {
 const parsedAddresses = (field) => (field?.value || []).map((entry) => entry.address?.toLowerCase()).filter(Boolean).sort();
 const visibleText = (html) => DomUtils.textContent(parseDocument(String(html || '')));
 const normalizedText = (value) => String(value || '').normalize('NFKC').replace(/\s+/g, '');
-const textOf = (parsed) => normalizedText(parsed.text || visibleText(parsed.html));
+// SMTP submits the HTML part to Trinity, so compare the same part when Apple Mail
+// later APPENDs its multipart/alternative Sent copy. The plain part can differ.
+const textOf = (parsed) => normalizedText(parsed.html ? visibleText(parsed.html) : parsed.text);
 
 export function savedCopyKeys(raw, parsed) {
   const content = JSON.stringify({
