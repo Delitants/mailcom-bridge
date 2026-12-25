@@ -10,7 +10,7 @@ const config = await readConfig();
 if (!config.accounts.length) throw new Error('No accounts configured; run setup first');
 const accounts = config.accounts.map((entry) => {
   const paths = accountPaths(entry.email);
-  const client = new MailComClient({ email: entry.email, sessionDir: paths.sessionDir, fetch: createSdkFetch() });
+  const client = new MailComClient({ email: entry.email, sessionDir: paths.sessionDir, fetch: createSdkFetch(fetch, entry.oauthClient) });
   const listPage = (folderId, offset, amount) => {
     const query = new URLSearchParams({ absoluteURI: 'false', orderBy: 'INTERNALDATE desc', amount: String(amount), offset: String(offset) });
     return client.http.request(

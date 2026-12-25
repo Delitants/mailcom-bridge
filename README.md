@@ -12,7 +12,11 @@ cd mailcom-bridge
 ./scripts/install.sh
 ```
 
-The installer asks where to bind the ports, creates a TLS certificate, and prompts for your mail.com address, regular login password, and a six-digit two-factor code if needed. It also asks how many days of mail to show; the default is **365**. Your mail.com password and two-factor code are used only during setup. Keep the bridge password printed at the end for your mail client.
+The installer asks where to bind the ports, creates a TLS certificate, and prompts for your mail.com address. It also asks how many days of mail to show; the default is **365**. Keep the bridge password printed at the end for your mail client.
+
+Choose **browser sign-in** (the default) for free accounts, including accounts without two-factor authentication. Open the printed mail.com URL on any device and sign in there. When the browser redirects to `lpebgcnlaohcgdfhbffjajlnpifdkllg.chromiumapp.org`, copy the **entire address-bar URL**, even if the page says it cannot load, and paste it into the installer's hidden prompt within 15 minutes. That address carries a one-time code; keep it private. The installer exchanges it on the bridge host, checks the mailbox address, and stores a refreshable MailCheck OAuth session. Your mail.com password stays in your browser.
+
+The alternative **password and two-factor code** method uses mobile OAuth. Your mail.com password and code are used only during setup. Some accounts cannot complete that route; use browser sign-in if it redirects to a support page.
 
 The default bind address is `127.0.0.1`. Choose the host's LAN IP during installation if another device needs to connect. If you use a custom hostname or IP, enter it as the certificate host so the certificate matches the address used by your mail client.
 

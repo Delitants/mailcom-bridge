@@ -107,3 +107,40 @@ test('OAuth reports unexpected page status, path and title without its body or q
     });
   }
 });
+
+test('MailCheck browser login exchanges only a matching callback and requires refresh access', async () => {
+  const { obtainMailcheckTokens } = await import('../src/oauth-login.mjs');
+  const { mailcheck } = await import('../src/oauth-clients.mjs');
+  let requests = 0;
+  const fetchImpl = async (url, init) => {
+    requests++;
+    assert.equal(url, 'https://oauth2.mail.com/token');
+    assert.equal(new Headers(init.headers).get('Authorization'), mailcheck.basicAuth);
+    const body = new URLSearchParams(init.body);
+    assert.equal(body.get('client_id'), 'mailcom_mailcheck_chrome');
+    assert.equal(body.get('code'), 'fixture-code');
+    assert.equal(body.get('redirect_uri'), mailcheck.redirectUri);
+    return Response.json({ access_token: 'web-access', refresh_token: 'web-refresh' });
+  };
+  const readCallback = async (url) => {
+    const authorize = new URL(url);
+    assert.equal(authorize.searchParams.get('login_hint'), 'fixture@example.test');
+    const callback = new URL(mailcheck.redirectUri);
+    callback.search = new URLSearchParams({ code: 'fixture-code', state: authorize.searchParams.get('state') });
+    return callback.toString();
+  };
+  const token = await obtainMailcheckTokens({ email: 'fixture@example.test', readCallback, fetchImpl });
+  assert.equal(token.refresh_token, 'web-refresh');
+  assert.equal(requests, 1);
+  for (const corrupt of ['state', 'origin', 'duplicate']) {
+    await assert.rejects(obtainMailcheckTokens({ email: 'fixture@example.test', fetchImpl,
+      readCallback: async (url) => {
+        const callback = new URL(await readCallback(url));
+        if (corrupt === 'state') callback.searchParams.set('state', 'wrong');
+        if (corrupt === 'origin') callback.hostname = 'evil.example';
+        if (corrupt === 'duplicate') callback.searchParams.append('code', 'second');
+        return callback.toString();
+      } }));
+  }
+  assert.equal(requests, 1);
+});

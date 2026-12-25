@@ -58,13 +58,22 @@ async function ensureTls(host) {
 async function addAccount(config) {
   const email = normalizeEmail(await ask('mail.com email: '));
   if (config.accounts.some((account) => account.email === email)) throw new Error('This account is already configured');
-  const password = await askSecret('mail.com login password (never stored): ');
+  const choice = (await ask('Sign-in method [1 browser (recommended); 2 password and two-factor code]: ')) || '1';
+  if (!['1', '2'].includes(choice)) throw new Error('Choose 1 or 2');
+  const oauthClient = choice === '1' ? 'mailcheck' : 'android';
+  const password = choice === '2' ? await askSecret('mail.com login password (never stored): ') : undefined;
   const paths = accountPaths(email);
-  console.log('Requesting a mail.com OAuth session. A two-factor code may be requested.');
-  await createAccountSession({ email, password, sessionDir: paths.sessionDir,
+  console.log('Requesting a mail.com OAuth session.');
+  await createAccountSession({ email, password, oauthClient, sessionDir: paths.sessionDir,
+    readCallback: async (url) => {
+      console.log(`Open this URL in your browser and sign in to ${email}:\n${url}`);
+      console.log('When redirected to chromiumapp.org, copy the entire URL from the address bar, even if the page cannot load.');
+      console.log('Paste it below within 15 minutes. The URL contains a one-time authorization code; keep it private.');
+      return askSecret('Browser callback URL (hidden): ');
+    },
     readCode: () => askSecret('Six-digit two-factor code: ') });
   const bridgePassword = newBridgePassword();
-  config.accounts.push({ email, id: paths.id, bridgePasswordHash: hashBridgePassword(bridgePassword) });
+  config.accounts.push({ email, id: paths.id, oauthClient, bridgePasswordHash: hashBridgePassword(bridgePassword) });
   await writeConfig(config);
   console.log(`Account added: ${email}`);
   console.log(`Apple Mail username: ${email}`);

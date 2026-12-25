@@ -48,6 +48,7 @@ export function validateConfig(config) {
   if (!Number.isSafeInteger(config.maxAgeDays) || config.maxAgeDays < 0 || config.maxAgeDays > 36500) throw new Error('Invalid maxAgeDays');
   const seen = new Set();
   for (const account of config.accounts) {
+    if (account.oauthClient !== undefined && !['android', 'mailcheck'].includes(account.oauthClient)) throw new Error('Invalid OAuth client');
     const email = normalizeEmail(account.email);
     if (seen.has(email) || account.id !== accountId(email) || !/^scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}$/.test(account.bridgePasswordHash)) {
       throw new Error('Invalid or duplicate account configuration');

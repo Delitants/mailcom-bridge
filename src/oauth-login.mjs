@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { Parser } from 'htmlparser2';
 import { FileSessionStore, MailComClient } from 'maildotcom-sdk';
 import { createSdkFetch } from './sdk-fetch.mjs';
+import { mailcheck } from './oauth-clients.mjs';
 
 // These public Android client constants are supplied by the pinned SDK. No
 // client credential from a user's installed MAILCOM app is shipped here.
@@ -207,8 +208,38 @@ export async function obtainAndroidTokens({ email, password, readCode, fetchImpl
   return token;
 }
 
-export async function createAccountSession({ email, password, sessionDir, readCode, fetchImpl = fetch }) {
-  const token = await obtainAndroidTokens({ email, password, readCode, fetchImpl });
+export async function obtainMailcheckTokens({ email, readCallback, fetchImpl = fetch }) {
+  if (!email || typeof readCallback !== 'function') throw new Error('Email and browser callback are required');
+  const state = randomBytes(32).toString('base64url');
+  const started = Date.now();
+  const authorize = new URL('https://oauth2.mail.com/authorize');
+  authorize.search = new URLSearchParams({ client_id: mailcheck.clientId, redirect_uri: mailcheck.redirectUri,
+    scope: 'mailbox_user_status_access mailbox_user_full_access login', response_type: 'code', state,
+    login_hint: email }).toString();
+  let callback;
+  try { callback = new URL(String(await readCallback(authorize.toString())).trim()); }
+  catch { throw new Error('Paste the complete callback URL from the browser address bar'); }
+  const expected = new URL(mailcheck.redirectUri);
+  if (callback.origin !== expected.origin || callback.pathname !== expected.pathname || callback.username || callback.password || callback.hash) throw new Error('Unexpected OAuth callback');
+  if (Date.now() - started > 15 * 60_000) throw new Error('Browser sign-in expired; run setup again');
+  if (callback.searchParams.getAll('state').length !== 1 || callback.searchParams.get('state') !== state) throw new Error('OAuth state mismatch');
+  if (callback.searchParams.has('error')) throw new Error('mail.com declined browser authorization');
+  const code = callback.searchParams.get('code');
+  if (!code || callback.searchParams.getAll('code').length !== 1) throw new Error('OAuth code was missing or ambiguous');
+  const response = await fetchImpl('https://oauth2.mail.com/token', { method: 'POST', redirect: 'manual',
+    headers: { Authorization: mailcheck.basicAuth, Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'authorization_code', client_id: mailcheck.clientId,
+      redirect_uri: mailcheck.redirectUri, code }) });
+  const token = await response.json().catch(() => ({}));
+  if (!response.ok || !token.access_token || !token.refresh_token) throw new Error('MailCheck OAuth token exchange failed');
+  return token;
+}
+
+export async function createAccountSession({ email, password, sessionDir, readCode, readCallback, oauthClient = 'android', fetchImpl = fetch }) {
+  if (!['android', 'mailcheck'].includes(oauthClient)) throw new Error('Unsupported OAuth client');
+  const token = oauthClient === 'mailcheck'
+    ? await obtainMailcheckTokens({ email, readCallback, fetchImpl })
+    : await obtainAndroidTokens({ email, password, readCode, fetchImpl });
   await mkdir(sessionDir, { recursive: true, mode: 0o700 });
   const store = new FileSessionStore(sessionDir);
   const now = Date.now();
@@ -218,11 +249,17 @@ export async function createAccountSession({ email, password, sessionDir, readCo
     ...(token.expires_in ? { expiresAt: now + token.expires_in * 1000 } : {}),
   });
   try {
-    const client = new MailComClient({ email, sessionDir, fetch: createSdkFetch(fetchImpl) });
+    const client = new MailComClient({ email, sessionDir, fetch: createSdkFetch(fetchImpl, oauthClient) });
     await client.auth.login();
     await client.folders.list();
+    if (oauthClient === 'mailcheck') {
+      const aliases = await client.account.aliases();
+      if (!(aliases.mailaddresslist || []).some((alias) => alias.address?.toLowerCase() === email.toLowerCase())) {
+        throw new Error('Browser account did not match the requested mailbox');
+      }
+    }
   } catch {
     await store.delete(email);
-    throw new Error('The new OAuth session could not access the mailbox');
+    throw new Error('The new OAuth session could not access or identify the requested mailbox');
   }
 }
