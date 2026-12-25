@@ -3,7 +3,8 @@ import test from 'node:test';
 import { obtainAndroidTokens, parseTotpForm } from '../src/oauth-login.mjs';
 const { ANDROID_REDIRECT_URI } = await import(new URL('./constants.js', import.meta.resolve('maildotcom-sdk')));
 
-function mockOauth({ twoFactor = true, wrongState = false, unsupported = false, repeatChallenge = false } = {}) {
+function mockOauth({ twoFactor = true, wrongState = false, unsupported = false, repeatChallenge = false,
+  supportRedirect = false, noPasswordRedirect = false } = {}) {
   let state;
   let codeSubmitted = 0;
   const calls = [];
@@ -20,7 +21,12 @@ function mockOauth({ twoFactor = true, wrongState = false, unsupported = false, 
     if (url.hostname === 'auth.mail.com' && url.pathname === '/loginapp/oauth2') return new Response('<html>Login</html>');
     if (url.hostname === 'login.mail.com' && url.pathname === '/login' && method === 'POST') {
       assert.equal(new URLSearchParams(init.body).get('password'), 'fixture-password');
+      if (noPasswordRedirect) return new Response('<title>Sign-in unavailable</title><body>private page body</body>');
+      if (supportRedirect) return redirect('https://support.mail.com/account/login/index.html?ticket=secret-query');
       return redirect(twoFactor ? 'https://auth.mail.com/interception' : 'https://oauth2.mail.com/authcode?authcode-context=fixture-context');
+    }
+    if (url.hostname === 'support.mail.com') {
+      return new Response('<title>Log in at mail.com for fixture-password</title><body>private page body</body>');
     }
     if (url.pathname === '/interception') {
       return new Response(unsupported ? '<html>No supported challenge</html>' :
@@ -82,7 +88,22 @@ test('Android OAuth prompts again when mail.com repeats the two-factor challenge
 
 test('OAuth rejects unsupported challenges and callback state mismatch', async () => {
   const unsupported = mockOauth({ unsupported: true });
-  await assert.rejects(obtainAndroidTokens({ email: 'fixture@example.test', password: 'fixture-password', readCode: async () => '123456', fetchImpl: unsupported.fetchImpl }), /Unsupported two-factor challenge/);
+  await assert.rejects(obtainAndroidTokens({ email: 'fixture@example.test', password: 'fixture-password', readCode: async () => '123456', fetchImpl: unsupported.fetchImpl }), /OAuth login stopped after password submission.*auth\.mail\.com\/interception/);
   const wrongState = mockOauth({ wrongState: true, twoFactor: false });
   await assert.rejects(obtainAndroidTokens({ email: 'fixture@example.test', password: 'fixture-password', readCode: async () => '123456', fetchImpl: wrongState.fetchImpl }), /state mismatch/);
+});
+
+test('OAuth reports unexpected page status, path and title without its body or query', async () => {
+  for (const scenario of [{ supportRedirect: true }, { noPasswordRedirect: true }]) {
+    const mock = mockOauth(scenario);
+    await assert.rejects(obtainAndroidTokens({ email: 'fixture@example.test', password: 'fixture-password',
+      readCode: async () => { throw new Error('Unexpected code prompt'); }, fetchImpl: mock.fetchImpl }), (error) => {
+      assert.match(error.message, /OAuth login stopped after password submission \(HTTP 200; page https:\/\//);
+      assert.match(error.message, /title "/);
+      assert.doesNotMatch(error.message, /fixture-password|secret-query|private page body/);
+      if (scenario.supportRedirect) assert.match(error.message, /support\.mail\.com\/account\/login\/index\.html/);
+      else assert.match(error.message, /login\.mail\.com\/login/);
+      return true;
+    });
+  }
 });

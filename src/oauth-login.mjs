@@ -57,6 +57,33 @@ function location(response, source, label) {
   return new URL(value, source);
 }
 
+function loginPageDescription(response, url, html, secrets) {
+  const page = mailHttps(url);
+  let path = page.pathname.split('/').map((part) => part.length > 80 || /%40|@/i.test(part) ? '[redacted]' : part).join('/');
+  let inTitle = false;
+  let title = '';
+  const parser = new Parser({
+    onopentag(name) { if (name === 'title') inTitle = true; },
+    ontext(value) { if (inTitle) title += value; },
+    onclosetag(name) { if (name === 'title') inTitle = false; },
+  }, { decodeEntities: true });
+  parser.end(html);
+  title = title.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[email]')
+    .replace(/[A-Za-z0-9_-]{32,}/g, '[redacted]').replace(/\s+/g, ' ').trim();
+  for (const secret of secrets) {
+    if (secret.length < 4) continue;
+    title = title.replaceAll(secret, '[redacted]');
+    path = path.replaceAll(secret, '[redacted]').replaceAll(encodeURIComponent(secret), '[redacted]');
+  }
+  return `HTTP ${response.status}; page ${page.origin}${path}${title ? `; title ${JSON.stringify(title.slice(0, 100))}` : ''}`;
+}
+
+async function unexpectedLoginPage(response, url, stage, secrets, html) {
+  const page = html ?? await response.text();
+  if (page.length > 1_000_000) throw new Error(`mail.com OAuth login stopped ${stage}: page exceeded 1 MB`);
+  throw new Error(`mail.com OAuth login stopped ${stage} (${loginPageDescription(response, url, page, secrets)})`);
+}
+
 export function parseTotpForm(html, base) {
   let current;
   const matches = [];
@@ -128,7 +155,10 @@ export async function obtainAndroidTokens({ email, password, readCode, fetchImpl
       'Content-Type': 'application/x-www-form-urlencoded', Origin: 'https://auth.mail.com', Referer: loginAppUrl.toString() },
     body: form,
   });
-  let next = location(login, 'https://login.mail.com/login', 'Password login');
+  const loginRedirect = login.headers.get('location');
+  const secrets = [email, password, context];
+  if (!loginRedirect) await unexpectedLoginPage(login, 'https://login.mail.com/login', 'after password submission', secrets);
+  let next = new URL(loginRedirect, 'https://login.mail.com/login');
   let codeAttempts = 0;
   for (let hop = 0; hop < 15 && !(next.origin === 'https://oauth2.mail.com' && next.pathname === '/authcode'); hop++) {
     mailHttps(next);
@@ -137,12 +167,12 @@ export async function obtainAndroidTokens({ email, password, readCode, fetchImpl
     const redirect = response.headers.get('location');
     if (redirect) { next = new URL(redirect, next); continue; }
     const html = await response.text();
-    if (html.length > 1_000_000) throw new Error('Two-factor page was too large');
+    const stage = codeAttempts ? 'after two-factor submission' : 'after password submission';
+    if (html.length > 1_000_000) await unexpectedLoginPage(response, next, stage, secrets, html);
     let totp;
     try { totp = parseTotpForm(html, next); }
     catch {
-      if (codeAttempts) throw new Error('Unsupported page after two-factor submission');
-      throw new Error('Unsupported two-factor challenge');
+      await unexpectedLoginPage(response, next, stage, secrets, html);
     }
     if (codeAttempts >= 3) throw new Error('Two-factor challenge did not complete after three codes');
     const action = new URL(totp.action, next);

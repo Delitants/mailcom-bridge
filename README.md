@@ -29,6 +29,8 @@ The default bind address is `127.0.0.1`. Choose the host's LAN IP during install
 
 The installer prints the self-signed certificate's SHA-256 fingerprint. Check it before trusting the certificate in your mail client. You can also use your own certificate and key by replacing `data/tls/cert.pem` and `data/tls/key.pem`, keeping them owner-only, then restarting the bridge.
 
+If mail.com redirects sign-in to a support or verification page, setup reports that page's HTTP status, path, and title. The bridge cannot complete that account check automatically. The report omits the page body, URL query, password, and OAuth tokens.
+
 ## Accounts and message age
 
 ```sh
